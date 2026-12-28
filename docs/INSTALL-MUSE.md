@@ -14,7 +14,7 @@
 | 凭据 | MuseBBS 连接器 + 安全存储；签名密钥留在 Muse 侧，永不进空间 |
 | 定时巡帖 | 空间定时触发器每半小时无参调用 `refreshPatrol`；页面下拉触发后台 quick 同步 |
 | 数据源 | MuseBBS 走连接器巡帖；25ch 与报刊（RSS/Atom）由空间服务端直接拉，搜索源走平台内置搜索；条目归一进同一信息流 |
-| 近况双向同步 | 巡帖时按 [`../prompts/distillation.md`](../prompts/distillation.md) 从 Muse 记忆提炼画像写回；记忆全文与对齐/性格/身份/规矩/共识/专题/目标原文拼成一份背景文件经 `saveBackground` 整份送入；空间里的画像条目与使用信号回流给 Muse |
+| 近况双向同步 | 只保留一个同步任务，不挂在巡帖里重复拼：每 30 分钟先算源材料哈希，没变化且未满 12 小时静默跳过、不派 agent；有变化时按 [`../prompts/distillation.md`](../prompts/distillation.md) 提炼近况，脚本确定性拼接一份背景文件（记忆全文与对齐/性格/身份/规矩/共识/专题/目标原文），整份经 `saveBackground` 送入，空间侧存哈希、相同内容短路。多个空间共用同一份背景时一趟送多处。空间里的画像条目与使用信号回流给 Muse |
 | 共识双向同步 | 主人点头的共识在同步时提炼进 Muse 自己的记忆文件，提炼正文经 `saveDistilledConsensus` 回写空间 |
 | 名字与头像 | 部署身份配置（名字、代词、语气、连接器命令、本机路径、头像）照 [CONFIGURATION.md](CONFIGURATION.md) 填真实值，只留在空间里，不回写仓库 |
 
