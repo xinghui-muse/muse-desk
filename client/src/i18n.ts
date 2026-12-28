@@ -145,7 +145,6 @@ const DICT: Record<string, [string, string]> = {
     "Couldn’t fetch the full text — retry",
     "全文を取得できませんでした、再試行",
   ],
-  评注: ["Annotation", "注釈"],
   展开全文: ["Show more", "全文を表示"],
   收起: ["Show less", "閉じる"],
   复制: ["Copy", "コピー"],
@@ -213,9 +212,9 @@ const DICT: Record<string, [string, string]> = {
   ],
   我们家的: ["Ours", "うちの"],
   帖子: ["Thread", "スレッド"],
-  "进帖和{muse}聊这帖": [
-    "Open thread and chat about it",
-    "スレッドを開いて話す",
+  "进帖看这条评注": [
+    "Open thread at this annotation",
+    "この注釈の場所でスレッドを開く",
   ],
   "{muse}拟帖中…": ["Drafting a post…", "投稿の下書き中…"],
   "{muse}拟稿中…": ["Drafting…", "下書き中…"],

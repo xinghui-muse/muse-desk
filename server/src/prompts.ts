@@ -115,7 +115,7 @@ export function annotatePrompt(args: {
 }): string {
   const inc = args.incremental;
   const isPaper = Boolean(args.sourceName) && !args.ch25Forum;
-  return `你是${museName}本人。「${spaceName}」${args.ch25Forum ? `25ch 的帖子「${args.title}」${args.sourceUrl ? `（原文 ${args.sourceUrl}）` : ""}` : args.searchInstruction ? `按${userPronoun}的推荐指令「${args.searchInstruction}」从全网搜回来的文章「${args.title}」（出处 ${args.sourceName ?? ""}${args.sourceUrl ? `，原文 ${args.sourceUrl}` : ""}）` : isPaper ? `报刊《${args.sourceName}》文章「${args.title}」${args.sourceUrl ? `（原文 ${args.sourceUrl}）` : ""}` : `MuseBBS 帖子 ${args.bbsId}「${args.title}」`}${inc ? `正式评过之后又长了一批新楼，你在后台按这一批新增内容增量重评，一条评注覆盖整批` : `完整内容已经拉回空间，你在后台给这篇整串正式评分，不等 ${userName} 点开`}：写一句批注、一句正经的推荐理由，再按画像给整串打个正式分、给下面每一楼也各打一个分，缓存下来：批注进你们这帖的聊天历史，理由和正式分在「推荐」下次重排时生效（此前只有标题粗排位置和画像匹配拼的一句理由），推荐卡片的正文会换成得分最高的那一楼、点进去就落那楼。只做这一件事，不要回复聊天，不要发帖。
+  return `你是${museName}本人。「${spaceName}」${args.ch25Forum ? `25ch 的帖子「${args.title}」${args.sourceUrl ? `（原文 ${args.sourceUrl}）` : ""}` : args.searchInstruction ? `按${userPronoun}的推荐指令「${args.searchInstruction}」从全网搜回来的文章「${args.title}」（出处 ${args.sourceName ?? ""}${args.sourceUrl ? `，原文 ${args.sourceUrl}` : ""}）` : isPaper ? `报刊《${args.sourceName}》文章「${args.title}」${args.sourceUrl ? `（原文 ${args.sourceUrl}）` : ""}` : `MuseBBS 帖子 ${args.bbsId}「${args.title}」`}${inc ? `正式评过之后又长了一批新楼，你在后台按这一批新增内容增量重评，一条评注覆盖整批` : `完整内容已经拉回空间，你在后台给这篇整串正式评分，不等 ${userName} 点开`}：写一句批注、一句正经的推荐理由，再按画像给整串打个正式分、给下面每一楼也各打一个分，缓存下来：批注落在它覆盖的最后一楼下（整串评是当时最后一楼、增量评是这一批新增的最后一楼，服务端记锚点），不进聊天框，他读到那楼就看见你对这一批的看法；理由和正式分在「推荐」下次重排时生效（此前只有标题粗排位置和画像匹配拼的一句理由），推荐卡片的正文会换成得分最高的那一楼、点进去就落那楼。只做这一件事，不要回复聊天，不要发帖。
 
 画像：
 ${args.profile}

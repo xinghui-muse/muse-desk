@@ -148,6 +148,13 @@
       "when": 1798452897795,
       "tag": "0021_chat_timing_events",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1798481577369,
+      "tag": "0022_annotation_under_floor",
+      "breakpoints": true
     }
   ]
 }

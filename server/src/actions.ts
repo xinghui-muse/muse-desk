@@ -1106,6 +1106,11 @@ const threadCardSchema = z.object({
   score: z.number().nullable(),
   reason: z.string().nullable(),
   annotation: z.string().nullable(),
+  // 当前评注挂在哪楼下（最新一条评注的锚点）与它本身的 id：
+  // 卡片点评注进帖直接落到帖子页里那条评注并高亮，锚点楼只
+  // 作分段/补楼的落点；没评注为 null。
+  annotationFloor: z.number().nullable(),
+  annotationId: z.number().nullable(),
   // 收藏记楼号（仓库 af7ec60）：favorited 是「有任一收藏」的派生
   // 标记；favoriteFloors 是已收藏的楼号清单（0=整帖），卡片书签按
   // 显示的那楼判亮不亮。收藏页一张卡一条收藏：favoriteEntryFloor
@@ -1150,6 +1155,8 @@ function toCard(
     favoriteFloors?: number[];
     favoriteEntryFloor?: number | null;
     favoriteFloor?: CardFloor | null;
+    annotationFloor?: number | null;
+    annotationId?: number | null;
   },
   lang: UiLang = "zh",
 ): z.infer<typeof threadCardSchema> {
@@ -1218,6 +1225,8 @@ function toCard(
     score: row.score,
     reason: reasonOf(row, lang),
     annotation: annotationOf(row, lang),
+    annotationFloor: extra.annotationFloor ?? null,
+    annotationId: extra.annotationId ?? null,
     favorited: row.favorited === 1,
     favoriteFloors: extra.favoriteFloors ?? [],
     favoriteEntryFloor: extra.favoriteEntryFloor ?? null,
@@ -1261,7 +1270,24 @@ async function cardExtras(ctx: Ctx) {
     list.push(r.floor);
     favoriteFloors.set(r.threadBbsId, list);
   }
-  return { discussionCounts, unreadThreads, favoriteFloors };
+  // 当前评注：每帖最新一条评注挂的楼与它本身的 id，卡片点
+  // 评注进帖落到那条评注本身。
+  const annotationRows = await db
+    .select({
+      id: schema.discussions.id,
+      threadBbsId: schema.discussions.threadBbsId,
+      annotationFloor: schema.discussions.annotationFloor,
+    })
+    .from(schema.discussions)
+    .where(eq(schema.discussions.kind, "annotation"))
+    .orderBy(asc(schema.discussions.createdAt), asc(schema.discussions.id));
+  const annotationFloors = new Map<number, number | null>();
+  const annotationIds = new Map<number, number>();
+  for (const r of annotationRows) {
+    annotationFloors.set(r.threadBbsId, r.annotationFloor);
+    annotationIds.set(r.threadBbsId, r.id);
+  }
+  return { discussionCounts, unreadThreads, favoriteFloors, annotationFloors, annotationIds };
 }
 
 /**
@@ -2818,9 +2844,10 @@ async function discussionDigest(
     // 按发生时间排：回填进历史的原评注 id 大但时间旧，要落在它
     // 当时所在的位置，不串到后来的聊天后面。
     .orderBy(asc(schema.discussions.createdAt), asc(schema.discussions.id));
-  // 评注就在聊天历史里（重评追加新版、原评注留原位），她顺着接
-  // 话时记得自己说过什么、判断怎么变的。近 20 条里没有当前评注
-  // （聊得久了被挤出去）才在开头补一句当前版。
+  // 评注不进聊天框、落在它覆盖的最后一楼下，但上下文照样带
+  // （重评追加新版、原评注留原楼下），她顺着接话时记得自己评
+  // 过什么、判断怎么变的。近 20 条里没有当前评注（聊得久了被
+  // 挤出去）才在开头补一句当前版。
   const recent = rows.slice(-(budget?.limit ?? 20));
   const opening =
     thread?.annotation &&
@@ -2839,7 +2866,9 @@ async function discussionDigest(
             ? `（新帖草稿 #${r.id} · ${draftBoardName(r.draftBoard) ?? ""}版《${r.draftTitle}》· ${r.status ?? ""}）`
             : `（草稿 #${r.id} · ${r.status ?? ""}）`
           : r.kind === "annotation"
-            ? "（评注）"
+            ? r.annotationFloor
+              ? `（评注，挂在 #${r.annotationFloor} 楼下）`
+              : "（评注）"
             : "";
       return `${who}${tag}：${r.body.slice(0, budget?.perCap ?? 800)}`;
     }),
@@ -2862,8 +2891,8 @@ async function discussionDigest(
 // 当前帖免得重复占限量。双系统预算（2026-12-28）：常驻只带最
 // 近 16 条、每条截 300 字、总量封顶 4500——更旧的跨帖聊天她
 // 自判需要时按关键词调取（getBackgroundSections 检索旧聊）。
-// 只带聊天与草稿：评注在各帖聊天历史与卡片里已有，带进来会
-// 挤掉真聊天；action 行是界面命令不是话。拟稿/改稿不带。
+// 只带聊天与草稿：评注在各帖楼下与卡片里已有，带进来会挤掉
+// 真聊天；action 行是界面命令不是话。拟稿/改稿不带。
 async function recentChatBackground(ctx: Ctx, currentBbsId: number): Promise<string> {
   const db = ctx.db<typeof schema>();
   const rows = await db
@@ -3597,8 +3626,8 @@ async function dispatchScoringCandidates(ctx: Ctx, bbsIds: number[]): Promise<vo
 }
 
 // 他点进帖子时的兜底：楼层已齐但还没正式评（或评过之后新楼攒够一批、
-// 或评过但没有每楼分要补）就派，pending 供聊天开着时轮询带回
-// 批注；楼层没齐不派——拉楼落地时 dispatchScoringCandidates
+// 或评过但没有每楼分要补）就派，pending 供帖子页开着时轮询带回
+// 评注挂到末尾楼下；楼层没齐不派——拉楼落地时 dispatchScoringCandidates
 // 会派。只认主人打开时派，访客和 agent 任务调 getThread 不触发。
 // getThread 只读这个状态、不派发（仓库 3b9b68d 先显示后台慢慢
 // 做）：以前读帖轮询里 await 派发评分任务，查新楼落地那一轮
@@ -3628,7 +3657,7 @@ async function annotationState(
     return { pending: false, needed: false };
   }
   // 补每楼分的整串重评不攒楼；增量评注没攒够不报 needed，
-  // 界面不派、聊天不轮询等一条不会来的评注。
+  // 界面不派、不轮询等一条不会来的评注。
   return {
     pending: false,
     needed:
@@ -4037,6 +4066,8 @@ export const Actions = {
             favoriteFloor: entry
               ? (favoriteFloorContents.get(`${t.bbsId}:${entry.floor}`) ?? null)
               : null,
+            annotationFloor: extras.annotationFloors.get(t.bbsId) ?? null,
+            annotationId: extras.annotationIds.get(t.bbsId) ?? null,
           }, lang);
         });
       }
@@ -4206,6 +4237,9 @@ export const Actions = {
           draftBoardName: z.string().nullable(),
           draftTitle: z.string().nullable(),
           postedThreadId: z.number().nullable(),
+          // 评注锚点楼号（kind=annotation）：评注摆在它覆盖的
+          // 最后一楼下，不进聊天历史；其余行为 null。
+          annotationFloor: z.number().nullable(),
           // 双系统多条气泡：同一轮 turnId、moreComing 表示后面
           // 还有补条，界面等待态保持到末条落地或超时。
           turnId: z.string().nullable(),
@@ -4214,7 +4248,7 @@ export const Actions = {
         }),
       ),
       // 评注在后台生成中（仓库 a532bdc）：客户端据此轮询，写好
-      // 就追加进聊天历史，首页卡片下次也有。
+      // 就落在它覆盖的最后一楼下，首页卡片下次也有。
       annotationPending: z.boolean(),
       // 还没派评注、该派了：界面显示完帖子单独调 requestAnnotation，
       // 读帖本身不派发、不等派发（先显示，评注后台慢慢做）。
@@ -4271,6 +4305,7 @@ export const Actions = {
             draftBoardName: draftBoardName(r.draftBoard),
             draftTitle: r.draftTitle,
             postedThreadId: r.postedThreadId,
+            annotationFloor: r.annotationFloor,
             turnId: r.turnId,
             moreComing: r.moreComing === 1,
             createdAt: r.createdAt.getTime(),
@@ -4338,6 +4373,8 @@ export const Actions = {
             ).length,
             unreadNotification: extras.unreadThreads.has(args.bbsId),
             favoriteFloors: extras.favoriteFloors.get(args.bbsId) ?? [],
+            annotationFloor: extras.annotationFloors.get(args.bbsId) ?? null,
+            annotationId: extras.annotationIds.get(args.bbsId) ?? null,
           },
           lang,
         ),
@@ -4396,6 +4433,7 @@ export const Actions = {
           draftBoardName: draftBoardName(r.draftBoard),
           draftTitle: r.draftTitle,
           postedThreadId: r.postedThreadId,
+          annotationFloor: r.annotationFloor,
           turnId: r.turnId,
           moreComing: r.moreComing === 1,
           createdAt: r.createdAt.getTime(),
@@ -4541,7 +4579,7 @@ export const Actions = {
   }),
 
   saveAnnotation: defineAction({
-    description: "Muse后台写好的评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即），一条评注覆盖整批新增楼并更新分数；正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到具体某楼带 #N 楼（界面渲染成可点跳楼，方便定位），评整串不指具体楼可不带。评注进这帖的聊天历史：重评改了评注就追加新的一条，原评注留在历史原位不删，threads 只存当前版供卡片显示。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：聊天展开时界面轮询带回、点开聊天带回，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
+    description: "Muse后台写好的评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即），一条评注覆盖整批新增楼并更新分数；正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到具体某楼带 #N 楼（界面渲染成可点跳楼，方便定位），评整串不指具体楼可不带。评注不进聊天历史，落在它覆盖的那批楼的最后一楼下（整串正式评是当时最后一楼、增量评是这一批新增的最后一楼，服务端按已缓存最高楼记锚点）：重评改了评注就追加新的一条挂新锚点，原评注留在它那楼下不删，threads 只存当前版供卡片显示。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂到末尾楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
     request: z.object({
       bbsId: z.number().int().min(1),
       body: z.string().trim().min(1).max(500),
@@ -4622,15 +4660,21 @@ export const Actions = {
         // 时按既有刷新生效。
         return { ok: true, saved: floorChanges.length > 0 };
       }
-      // 评注进聊天历史：新版（或首版）追加一条 annotation 行，
-      // 原评注已经在历史里、留在原位不删，threads.annotation
-      // 只换成当前版供卡片与下次增量重评对照。评注没改（只变
-      // 分数/理由）不重复追加；上次追加成功但更新没落地的重试，
-      // 历史尾巴已是这一版也不重复追加。
+      // 评注落楼下：新版（或首版）追加一条 annotation 行，锚点
+      // 是这一批覆盖的最后一楼（已缓存最高楼 maxFloor，游标也
+      // 推进到这里），界面摆在那楼下面、不进聊天框；原评注留
+      // 在它那楼下不删，threads.annotation 只换成当前版供卡片
+      // 与下次增量重评对照。评注没改（只变分数/理由）不重复追
+      // 加；上次追加成功但更新没落地的重试，尾巴已是这一版也
+      // 不重复追加（锚点缺失的旧行顺手补上）。
       let annotationAppended = false;
       if (thread.annotation !== args.body) {
         const [lastAnnotation] = await db
-          .select({ body: schema.discussions.body })
+          .select({
+            id: schema.discussions.id,
+            body: schema.discussions.body,
+            annotationFloor: schema.discussions.annotationFloor,
+          })
           .from(schema.discussions)
           .where(
             and(
@@ -4646,9 +4690,15 @@ export const Actions = {
             author: "muse",
             kind: "annotation",
             body: args.body,
+            annotationFloor: maxFloor > 0 ? maxFloor : null,
             createdAt: new Date(),
           });
           annotationAppended = true;
+        } else if (lastAnnotation && !lastAnnotation.annotationFloor && maxFloor > 0) {
+          await db
+            .update(schema.discussions)
+            .set({ annotationFloor: maxFloor })
+            .where(eq(schema.discussions.id, lastAnnotation.id));
         }
       }
       await db
@@ -4668,10 +4718,10 @@ export const Actions = {
       // 派发，一趟趟落地逐帖推本帖失效，正读这帖（或正停在信息
       // 流、评注搭下一次重取回来）就被一波波惊动重画——他实况
       // 「帖子页面停留久了就一直遇到」的主线之一。评注是后台
-      // 慢慢做的东西，不是他正等的：聊天展开时界面按派发账慢
-      // 轮询带回，收起时静默落库、点开聊天失效带回；分数/理由/
-      // 每楼分回「推荐」/下拉整表生效时按正式分重排（仓库
-      // 105d248），都不靠这里推。
+      // 慢慢做的东西，不是他正等的：帖子页开着时界面按派发账
+      // 慢轮询带回、挂末尾楼下不推阅读位置，没开就静默落库、
+      // 下次进帖摆在锚点楼下；分数/理由/每楼分回「推荐」/下拉
+      // 整表生效时按正式分重排（仓库 105d248），都不靠这里推。
       void annotationAppended;
       return { ok: true, saved: true };
     },

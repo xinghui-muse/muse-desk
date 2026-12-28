@@ -28,7 +28,7 @@
 // 滚动与重载恢复、细金线聚焦、
 // 收藏撤销、画像面板。等待回复时状态只进输入框占位并停用输入；
 // 可执行建议的代码块带一键复制，共识块后跟自己的「存为共识」钮，
-// 她的新回复落地停在回复开头。画像面板有
+// 聊天面板打开回到上次停留处、没记录默认最底，草稿同算历史；评注不进聊天，落在它覆盖的那批楼的最后一楼下。画像面板有
 // 「我们认同的事」——认同的东西经他点头提炼进Muse记忆。草稿改稿走
 // 「点评」：他只在输入框给意见，Muse重写正文，不直接改正文。帖内
 // 聊天与拟稿点评全程原地更新：输入文字只住输入框、打字不重渲整页，
@@ -1136,95 +1136,226 @@ function parseUiAction(body: string): UiAction | null {
   }
 }
 
-// 聊天滚动（仓库 0b40b56 + 11111ad）：她的新回复（或新草稿）落地
-// 停在它开头，从头读，不跳最底；自己刚发才滚到底看等待。展开时
-// （含首次展开、收起期间落的回复）最后一句是她的就停在它开头，
-// 是他的（还在等）才落到底。气泡带 data-mid 定位。等待态切换、
-// 轮询刷新都不拽滚动；他翻上去看旧话时新回复只追加在下面，
-// 不把人拽回新回复开头（离底部远就不自动滚，收起再展开才落位）。
-// 面板开着时新气泡落地改平滑滚到它开头（他 2026-12-28 真机：
-// 首次回复与补条落地都闪）：以前 scrollTop 瞬时跳一整屏历史，
-// 眼睛读作整页重画——主页面 DOM 那一帧其实没动，动的是历史区
-// 整面跳帧。平滑滚是看得见的滚动、不是闪；展开落位仍瞬时
-// （那是打开动作本身）。减动效偏好下不动画、直接落位。
+// 聊天滚动定位（他 2026-12-28 定）：打开面板回到上一次停留的
+// 位置，没有记录默认最底。以前打开落到最后一条回复开头，后面
+// 追加的评注、草稿卡不算数，人被留在半截、还得自己往下翻——
+// 现在所有条目（聊天/草稿卡，气泡都带 data-mid；评注已搬到
+// 它覆盖的最后一楼下、不算聊天历史）同等算历史内容，停留位置
+// 按讨论串随走随存（sessionStorage，同
+// chat-open/draft 口径）：存首个可见条目的 id 与它相对历史区
+// 顶的偏移，打开时对回原处；停在底部附近存 atBottom，打开直接
+// 到最底，收起期间新落的条目也一并看见。面板开着时新条目
+// 到达：人在底部附近跟随到底（平滑滚，看得见的滚动不是闪；
+// 减动效偏好下直接落位），人在上翻看旧话只追加在下面、不强
+// 拉。自己刚发照旧落到底看等待。等待态切换、轮询刷新不拽滚动。
+type ChatScrollStay = {
+  mid: number;
+  offset: number;
+  scrollTop: number;
+  atBottom: boolean;
+};
+function loadChatScrollStay(threadKey: string): ChatScrollStay | null {
+  try {
+    const parsed = JSON.parse(
+      storageGet(`muse-cha-shui-jian:chat-scroll:${threadKey}`) ?? "",
+    ) as Partial<ChatScrollStay>;
+    if (
+      typeof parsed.mid !== "number" ||
+      typeof parsed.offset !== "number" ||
+      typeof parsed.scrollTop !== "number" ||
+      !Number.isFinite(parsed.mid + parsed.offset + parsed.scrollTop)
+    )
+      return null;
+    return {
+      mid: parsed.mid,
+      offset: parsed.offset,
+      scrollTop: Math.max(0, parsed.scrollTop),
+      atBottom: parsed.atBottom === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 条目在历史区内容坐标里的顶（scrollTop 同一把尺）：沿
+// offsetParent 链累加布局偏移，不用 getBoundingClientRect——
+// 面板打开动画 scale(0.97) 那一帧 rect 差值被缩放，锚点越深
+// 对位差得越多，探针实测每收起重开往上漂几行。布局坐标不认
+// 动画，存与对位同一把尺。
+function chatContentTop(el: HTMLElement, node: HTMLElement): number {
+  let top = node.offsetTop;
+  let parent = node.offsetParent as HTMLElement | null;
+  while (parent && parent !== el && parent !== el.offsetParent) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent as HTMLElement | null;
+  }
+  return parent === el ? top + el.clientTop : top - el.offsetTop;
+}
+
 function useChatScroll(
   historyRef: RefObject<HTMLDivElement | null>,
   open: boolean,
   ready: boolean,
   messages: { id: number; author: "user" | "muse"; kind?: string }[],
+  threadKey: string,
+  // 随处聊历史只画最近一段：停留锚点不在已画窗口里时扩窗把它
+  // 画进来（返回 true 表示已扩、等下一帧再对位）；帖内整串都画，
+  // 不传。
+  ensureVisible?: (mid: number) => boolean,
 ) {
   const prevRef = useRef<{ lastId: number; open: boolean } | null>(null);
   const distanceToBottomRef = useRef(0);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const ensureVisibleRef = useRef(ensureVisible);
+  ensureVisibleRef.current = ensureVisible;
+  // 平滑跟随到底途中 scroll 事件报的是半路位置，这段时间不存，
+  // 滚完由定时器存真停留处；人中途自己滚走，存的也是他停下
+  // 的地方；中途收起面板，记录还停在跟随前的底部口径。
+  const programmaticUntilRef = useRef(0);
+
+  // 随走随存停留位置：滚动时按帧节流存，定位动作后显式存一次
+  // （位置没变不发 scroll 事件，靠它落盘）。
+  const saveStay = useCallback(() => {
+    const el = historyRef.current;
+    if (!el || !el.isConnected) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    distanceToBottomRef.current = distance;
+    const items = el.querySelectorAll<HTMLElement>("[data-mid]");
+    let anchor: HTMLElement | null = null;
+    let anchorTop = 0;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item) continue;
+      const top = chatContentTop(el, item);
+      if (top + item.offsetHeight > el.scrollTop + 1) {
+        anchor = item;
+        anchorTop = top;
+        break;
+      }
+    }
+    if (!anchor) {
+      anchor = items[items.length - 1] ?? null;
+      if (anchor) anchorTop = chatContentTop(el, anchor);
+    }
+    if (!anchor) return;
+    const mid = Number(anchor.dataset.mid);
+    if (!Number.isFinite(mid)) return;
+    const stay: ChatScrollStay = {
+      mid,
+      offset: Math.round(anchorTop - el.scrollTop),
+      scrollTop: Math.round(el.scrollTop),
+      atBottom: distance <= 48,
+    };
+    storageSet(
+      `muse-cha-shui-jian:chat-scroll:${threadKey}`,
+      JSON.stringify(stay),
+    );
+  }, [historyRef, threadKey]);
+
   useEffect(() => {
     const el = historyRef.current;
     if (!el || !open) return;
+    let frame = 0;
     const onScroll = () => {
-      distanceToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight;
+      distanceToBottomRef.current =
+        el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (Date.now() < programmaticUntilRef.current) return;
+      if (!frame) {
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          saveStay();
+        });
+      }
     };
     onScroll();
     el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  }, [historyRef, open, ready]);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [historyRef, open, ready, saveStay]);
+
   useLayoutEffect(() => {
     if (!ready) return;
-    // 落点认最后一条聊天/草稿：评注是后台追加的，打开聊天
-    // 落到评注上会把真正的聊天埋在上面（他实况问过只剩评注）。
-    const last = [...messages].reverse().find((m) => m.kind !== "annotation");
     const el = historyRef.current;
-    const toMessageStart = (id: number, smooth = false) => {
+    const lastId = messages[messages.length - 1]?.id ?? 0;
+    const toBottom = (smooth = false) => {
       if (!el) return;
-      const target = el.querySelector<HTMLElement>(`[data-mid="${id}"]`);
-      if (target) {
-        const top =
-          el.scrollTop +
-          target.getBoundingClientRect().top -
-          el.getBoundingClientRect().top -
-          12;
-        // 落点离当前位置不到一小段就不滚：短回复的开头本就在
-        // 眼前，为几十像素起一趟平滑滚、整面历史重绘一遍，
-        // 就是白闪的一路（白闪排查）。位置不动、气泡照常在。
-        if (smooth && Math.abs(top - el.scrollTop) < 24) return;
-        if (
-          smooth &&
-          !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ) {
-          el.scrollTo({ top, behavior: "smooth" });
-        } else {
-          el.scrollTop = top;
-        }
-      } else if (smooth) {
+      // 落点离当前位置不到一小段就不起平滑滚：为几十像素整面
+      // 历史重绘一遍，就是白闪的一路（白闪排查）。直接落位。
+      if (
+        smooth &&
+        el.scrollHeight - el.clientHeight - el.scrollTop >= 24 &&
+        !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        programmaticUntilRef.current = Date.now() + 500;
         el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        window.setTimeout(saveStay, 500);
       } else {
         el.scrollTop = el.scrollHeight;
+        saveStay();
       }
     };
-    if (!prevRef.current) {
-      prevRef.current = { lastId: last?.id ?? 0, open };
-      if (open && el) {
-        if (last?.author === "muse") toMessageStart(last.id);
-        else el.scrollTop = el.scrollHeight;
+    const restoreStay = () => {
+      if (!el) return;
+      const stay = loadChatScrollStay(threadKey);
+      if (!stay || stay.atBottom || messages.length === 0) {
+        toBottom();
+        return;
       }
+      const align = (): boolean => {
+        const anchor = el.querySelector<HTMLElement>(
+          `[data-mid="${stay.mid}"]`,
+        );
+        if (!anchor) return false;
+        el.scrollTop = chatContentTop(el, anchor) - stay.offset;
+        saveStay();
+        return true;
+      };
+      if (align()) return;
+      if (ensureVisibleRef.current?.(stay.mid)) {
+        // 锚点在已画窗口之外、刚扩窗：等它画进来再对位，面板
+        // 已收起就作罢（下次打开重新对）。
+        let attempts = 0;
+        const retry = () => {
+          if (!openRef.current || !el.isConnected) return;
+          if (align()) return;
+          if (++attempts < 20) requestAnimationFrame(retry);
+          else toBottom();
+        };
+        requestAnimationFrame(retry);
+        return;
+      }
+      // 锚点条目已不在串里（草稿被清之类）：退回记下的滚动量，
+      // 钳在当前可滚范围内，不跳最底把人甩走。
+      el.scrollTop = Math.min(
+        stay.scrollTop,
+        Math.max(0, el.scrollHeight - el.clientHeight),
+      );
+      saveStay();
+    };
+    if (!prevRef.current) {
+      prevRef.current = { lastId, open };
+      if (open) restoreStay();
       return;
     }
     const prev = prevRef.current;
     if (open && el) {
-      const firstNewFromHer = messages.find(
-        (m) => m.id > prev.lastId && m.author === "muse" && m.kind !== "annotation",
-      );
-      if (firstNewFromHer && prev.open && distanceToBottomRef.current > 160) {
-        // 他翻上去看旧话：新回复追加在下面，不拽滚动。
-      } else if (firstNewFromHer) {
-        toMessageStart(firstNewFromHer.id, true);
-      } else if (!prev.open) {
-        if (last?.author === "muse") toMessageStart(last.id);
-        else el.scrollTop = el.scrollHeight;
-      } else if (last && last.id > prev.lastId && last.author === "user") {
-        el.scrollTop = el.scrollHeight;
+      if (!prev.open) {
+        restoreStay();
+      } else {
+        const fresh = messages.filter((m) => m.id > prev.lastId);
+        if (fresh.some((m) => m.author === "user")) {
+          toBottom();
+        } else if (fresh.length > 0 && distanceToBottomRef.current <= 160) {
+          toBottom(true);
+        }
+        // 人在上翻看：新条目只追加在下面，不强拉。
       }
-      prev.lastId = messages[messages.length - 1]?.id ?? prev.lastId;
     }
-    prev.open = open;
-  }, [historyRef, open, ready, messages]);
+    prevRef.current = { lastId, open };
+  }, [historyRef, open, ready, messages, threadKey, saveStay]);
 }
 
 // 点聊天界面之外收起浮坞（仓库 30a2a0c）：收起发生在
@@ -1389,6 +1520,7 @@ function loadSavedView(): {
   sourceFilter: string;
   openThread: number | null;
   targetPost: number | null;
+  targetAnnotation: number | null;
   targetBottom: boolean;
   openChat: boolean;
 } {
@@ -1398,6 +1530,7 @@ function loadSavedView(): {
       sourceFilter?: unknown;
       openThread?: unknown;
       targetPost?: unknown;
+      targetAnnotation?: unknown;
       targetBottom?: unknown;
       openChat?: unknown;
     };
@@ -1418,6 +1551,14 @@ function loadSavedView(): {
         : null;
     // 点评论图标进来要落到最后一楼、点聊聊进来要展开讨论串，加载中
     // 页面被重载，回来照样按这个落位。
+    // 点信息流评注进来要落的那条评注 id 也存下，加载中重载回来照样落它身上。
+    const targetAnnotation =
+      targetPost !== null &&
+      typeof parsed.targetAnnotation === "number" &&
+      Number.isFinite(parsed.targetAnnotation) &&
+      parsed.targetAnnotation > 0
+        ? parsed.targetAnnotation
+        : null;
     const targetBottom = openThread !== null && parsed.targetBottom === true;
     const openChat = openThread !== null && parsed.openChat === true;
     // 数据源筛选跟页签一起存：以前它只在内存里，下拉触发外壳
@@ -1428,13 +1569,14 @@ function loadSavedView(): {
       typeof parsed.sourceFilter === "string" && parsed.sourceFilter.length <= 80
         ? parsed.sourceFilter
         : "";
-    return { tab, sourceFilter, openThread, targetPost, targetBottom, openChat };
+    return { tab, sourceFilter, openThread, targetPost, targetAnnotation, targetBottom, openChat };
   } catch {
     return {
       tab: "foryou",
       sourceFilter: "",
       openThread: null,
       targetPost: null,
+      targetAnnotation: null,
       targetBottom: false,
       openChat: false,
     };
@@ -1773,6 +1915,9 @@ export function App() {
   const [loadMorePending, setLoadMorePending] = useState(false);
   const [openThread, setOpenThread] = useState<number | null>(savedView.openThread);
   const [targetPost, setTargetPost] = useState<number | null>(savedView.targetPost);
+  const [targetAnnotation, setTargetAnnotation] = useState<number | null>(
+    savedView.targetAnnotation,
+  );
   const [targetBottom, setTargetBottom] = useState(savedView.targetBottom);
   const [openChat, setOpenChat] = useState(savedView.openChat);
   const [threadSeed, setThreadSeed] = useState<ThreadSeed | null>(() =>
@@ -2058,6 +2203,7 @@ export function App() {
     bbsId: number,
     opts?: {
       targetPost?: number;
+      targetAnnotation?: number;
       anchorKey?: string;
       targetBottom?: boolean;
       openChat?: boolean;
@@ -2072,6 +2218,11 @@ export function App() {
       anchorTop: anchor ? anchor.getBoundingClientRect().top : null,
     };
     setTargetPost(opts?.targetPost && opts.targetPost > 0 ? opts.targetPost : null);
+    setTargetAnnotation(
+      opts?.targetAnnotation && opts.targetAnnotation > 0
+        ? opts.targetAnnotation
+        : null,
+    );
     setTargetBottom(opts?.targetBottom === true);
     setOpenChat(opts?.openChat === true);
     if (opts?.seed && opts.seed.bbsId === bbsId) {
@@ -2166,9 +2317,17 @@ export function App() {
   useEffect(() => {
     storageSet(
       VIEW_KEY,
-      JSON.stringify({ tab, sourceFilter, openThread, targetPost, targetBottom, openChat }),
+      JSON.stringify({
+        tab,
+        sourceFilter,
+        openThread,
+        targetPost,
+        targetAnnotation,
+        targetBottom,
+        openChat,
+      }),
     );
-  }, [tab, sourceFilter, openThread, targetPost, targetBottom, openChat]);
+  }, [tab, sourceFilter, openThread, targetPost, targetAnnotation, targetBottom, openChat]);
 
   const feed = useQuery({
 
@@ -3087,6 +3246,7 @@ export function App() {
   // App 时，正在读的帖子页整棵不跟着重渲，数据落地只动内容区。
   const onTargetConsumed = useCallback(() => {
     setTargetPost(null);
+    setTargetAnnotation(null);
     setTargetBottom(false);
   }, []);
   const onThreadBack = useCallback(() => {
@@ -3188,6 +3348,7 @@ export function App() {
             bbsId={openThread}
             seed={threadSeed?.bbsId === openThread ? threadSeed : null}
             targetPost={targetPost}
+            targetAnnotation={targetAnnotation}
             targetBottom={targetBottom}
             openChat={openChat}
             mainFrozen={mainFrozen}
@@ -3493,6 +3654,7 @@ const FeedList = memo(function FeedList({
     bbsId: number,
     opts?: {
       targetPost?: number;
+      targetAnnotation?: number;
       targetBottom?: boolean;
       openChat?: boolean;
       anchorKey?: string;
@@ -3842,6 +4004,7 @@ const ThreadCard = memo(function ThreadCard({
     bbsId: number,
     opts?: {
       targetPost?: number;
+      targetAnnotation?: number;
       targetBottom?: boolean;
       openChat?: boolean;
       anchorKey?: string;
@@ -4051,20 +4214,24 @@ const ThreadCard = memo(function ThreadCard({
             </p>
           )}
           {card.annotation && (
-            // 评注可点：点评注进帖并打开聊天（落点照卡片显示楼）；
-            // 评注里的楼号钮仍是跳楼，不开聊天。整块点击用覆盖钮，
-            // 楼号钮浮在覆盖钮之上单独可点。
+            // 评注可点：点评注进帖直接落到帖子页里那条评注本身
+            // 并高亮（锚点楼只作分段/补楼落点，锚点缺失退回卡片
+            // 显示楼）；评注里的楼号钮仍是跳楼。整块点击用覆盖
+            // 钮，楼号钮浮在覆盖钮之上单独可点。
             <div className="relative mt-2.5 flex gap-2.5 rounded-[var(--radius)] bg-[var(--surface-2)] px-3 py-2.5">
               <button
                 type="button"
-                aria-label={t("进帖和{muse}聊这帖")}
-                onClick={() =>
+                aria-label={t("进帖看这条评注")}
+                onClick={() => {
+                  const floor = card.annotationFloor ?? shownFloor;
                   onOpen(card.bbsId, {
-                    openChat: true,
-                    ...(shownFloor > 1 ? { targetPost: shownFloor } : {}),
+                    targetPost: floor,
+                    ...(card.annotationId
+                      ? { targetAnnotation: card.annotationId }
+                      : {}),
                     anchorKey,
-                  })
-                }
+                  });
+                }}
                 className="absolute inset-0 min-h-0 rounded-[var(--radius)]"
               />
               <span className="pointer-events-none">
@@ -4405,31 +4572,47 @@ const MuseBubble = memo(function MuseBubble({
   return !maxFloorChangeAffects(next.msg.body, false, prev.maxFloor, next.maxFloor);
 });
 
-// 评注气泡 memo（同 MuseBubble 口径）：以前评注是讨论 map 里内联的
-// div，帖子页任何一次重渲（打字、提示出现、滚动阈值翻转）整串评注
-// 跟着重排版；现在只认它自己那条与楼号引用是否跨过总楼数。
+// 评注块 memo（同 MuseBubble 口径）：评注不进聊天，摆在它覆盖
+// 的那批楼的最后一楼下（一条评多楼挂其中最后一楼），楼号引用
+// 可点照旧。布局风格与信息流卡片评注同一套：实底圆角框、头像
+// 与署名（部署配置）同行、正文跟在署名后，不写「评注」二字。
+// 从信息流点评注进来落到这条本身时高亮几秒（highlighted）。
+// 只认它自己那条、高亮与楼号引用是否跨过总楼数，帖子页其它
+// 重渲（打字、提示、滚动阈值）不让整列评注跟着重排版。
 const AnnotationBubble = memo(
   function AnnotationBubble({
     msg,
     maxFloor,
+    highlighted,
     onJumpFloor,
   }: {
     msg: DiscussionMsg;
     maxFloor?: number;
+    highlighted?: boolean;
     onJumpFloor?: (floor: number) => void;
   }) {
     return (
       <div
-        data-mid={msg.id}
-        className="whitespace-pre-line rounded-2xl border border-dashed border-[var(--border)] px-3.5 py-2.5 text-[15px] leading-relaxed"
+        id={`annotation-${msg.id}`}
+        className={`flex scroll-mt-24 gap-2.5 rounded-[var(--radius)] px-3 py-2.5 transition-colors duration-700 ${
+          highlighted
+            ? "bg-[color-mix(in_srgb,var(--gold)_22%,var(--surface-2))] ring-1 ring-[color-mix(in_srgb,var(--gold)_55%,transparent)]"
+            : "bg-[var(--surface-2)]"
+        }`}
       >
-        <span className="mb-1 block text-xs text-[var(--gold)]">{t("评注")}</span>
-        <FloorRefText text={msg.body} maxFloor={maxFloor} onJumpFloor={onJumpFloor} />
+        <Avatar name={deployment.museName} seed="muse" size={26} />
+        <p className="min-w-0 whitespace-pre-line text-sm leading-relaxed">
+          <span className="mr-1.5 font-medium text-[var(--gold)]">
+            {deployment.museName}
+          </span>
+          <FloorRefText text={msg.body} maxFloor={maxFloor} onJumpFloor={onJumpFloor} />
+        </p>
       </div>
     );
   },
   (prev, next) =>
     prev.msg === next.msg &&
+    prev.highlighted === next.highlighted &&
     prev.onJumpFloor === next.onJumpFloor &&
     !maxFloorChangeAffects(next.msg.body, false, prev.maxFloor, next.maxFloor),
 );
@@ -4437,8 +4620,8 @@ const AnnotationBubble = memo(
 // 讨论串列表 memo：父级因打字（有无文字翻转）、提示、滚动阈值、
 // 等待状态重渲时，整串气泡/草稿卡不跟着 reconciling 一遍；新消息
 // 落地 messages 换新引用才进来，旧气泡各自 memo 只追加新的一条、
-// 草稿卡只换状态变了的那张。帖内与随处聊共用（随处聊没有评注行、
-// 不给楼号跳转，messages 已滤掉）。
+// 草稿卡只换状态变了的那张。帖内与随处聊共用，聊天只留真聊天与
+// 草稿卡（评注在楼下，messages 已滤掉；随处聊不给楼号跳转）。
 const DiscussionList = memo(function DiscussionList({
   messages,
   emptyText,
@@ -4478,14 +4661,7 @@ const DiscussionList = memo(function DiscussionList({
   return (
     <>
       {messages.map((msg) =>
-        msg.kind === "annotation" ? (
-          <AnnotationBubble
-            key={msg.id}
-            msg={msg}
-            maxFloor={maxFloor}
-            onJumpFloor={onJumpFloor}
-          />
-        ) : msg.kind === "draft" ? (
+        msg.kind === "draft" ? (
           <DraftCard
             key={msg.id}
             msg={msg}
@@ -4684,6 +4860,7 @@ function discussionRowEqual(a: DiscussionRow, b: DiscussionRow): boolean {
       a.draftBoardName === b.draftBoardName &&
       a.draftTitle === b.draftTitle &&
       a.postedThreadId === b.postedThreadId &&
+      a.annotationFloor === b.annotationFloor &&
       a.turnId === b.turnId &&
       a.moreComing === b.moreComing &&
       a.createdAt === b.createdAt)
@@ -5072,7 +5249,20 @@ const FeedChat = memo(function FeedChat({
   if (data && (open || seenCountRef.current === null)) {
     seenCountRef.current = messages.length;
   }
-  useChatScroll(historyRef, open, Boolean(data), messages);
+  // 打开恢复上次停留处（见 useChatScroll）：锚点比已画窗口还早
+  // （扩过窗翻上去、重载后窗口缩回 30 条）就扩窗把它画进来。
+  const ensureHistoryVisible = useCallback(
+    (mid: number) => {
+      const index = messages.findIndex((m) => m.id === mid);
+      if (index < 0) return false;
+      const needed = messages.length - index;
+      if (needed <= effectiveHistoryWindow) return false;
+      setHistoryWindow(needed);
+      return true;
+    },
+    [messages, effectiveHistoryWindow],
+  );
+  useChatScroll(historyRef, open, Boolean(data), messages, "feed", ensureHistoryVisible);
   useChatTimingRender(0, open, messages);
   useBubbleLandingGeometry(0, open, messages, historyRef, panelRef);
   const hasUnread =
@@ -5448,6 +5638,7 @@ const PostFloor = memo(function PostFloor({
   post,
   maxFloor,
   highlighted,
+  withAnnotations,
   favorited,
   showOriginal,
   translating,
@@ -5459,6 +5650,9 @@ const PostFloor = memo(function PostFloor({
   post: ThreadData["posts"][number];
   maxFloor: number;
   highlighted: boolean;
+  // 楼下挂着评注：评注与这楼是一组，中间不加横线，组底的线由
+  // 评注容器收口（见 PostFloors）。
+  withAnnotations: boolean;
   favorited: boolean;
   // 每楼自己的翻译控件（仓库 1f913f4）：没译全摆「翻译」钮
   // （在译摆「正在翻译中…」），点只译这一楼（主楼连标题）；
@@ -5478,7 +5672,9 @@ const PostFloor = memo(function PostFloor({
   return (
     <article
       id={`post-${post.number}`}
-      className={`scroll-mt-24 border-b border-[var(--border)] px-4 py-3.5 transition-colors duration-700 ${
+      className={`scroll-mt-24 px-4 py-3.5 transition-colors duration-700 ${
+        withAnnotations ? "" : "border-b border-[var(--border)]"
+      } ${
         highlighted
           ? "bg-[color-mix(in_srgb,var(--gold)_16%,transparent)]"
           : post.isMine
@@ -5558,6 +5754,7 @@ const PostFloor = memo(function PostFloor({
 }, (prev, next) =>
   prev.post === next.post &&
   prev.highlighted === next.highlighted &&
+  prev.withAnnotations === next.withAnnotations &&
   prev.favorited === next.favorited &&
   prev.showOriginal === next.showOriginal &&
   prev.translating === next.translating &&
@@ -5570,9 +5767,11 @@ const PostFloor = memo(function PostFloor({
 
 const PostFloors = memo(function PostFloors({
   posts,
+  annotationsByFloor,
   maxFloor,
   shownFloors,
   highlightedPost,
+  highlightedAnnotation,
   favoriteFloors,
   floorLangChoice,
   floorTranslating,
@@ -5582,9 +5781,13 @@ const PostFloors = memo(function PostFloors({
   onJumpFloor,
 }: {
   posts: ThreadData["posts"];
+  // 评注按锚点楼号分组（ThreadView 算好：锚点楼不在已显示楼层
+  // 里时挂它下面最近的已显示楼），摆在那楼正文下面。
+  annotationsByFloor: ReadonlyMap<number, DiscussionMsg[]>;
   maxFloor: number;
   shownFloors: number;
   highlightedPost: number | null;
+  highlightedAnnotation: number | null;
   favoriteFloors: number[];
   floorLangChoice: Record<number, "orig" | "trans">;
   floorTranslating: ReadonlySet<number>;
@@ -5595,24 +5798,47 @@ const PostFloors = memo(function PostFloors({
 }) {
   return (
     <>
-      {posts.slice(0, shownFloors).map((post) => (
-        <PostFloor
-          key={post.number}
-          post={post}
-          maxFloor={maxFloor}
-          highlighted={highlightedPost === post.number}
-          favorited={favoriteFloors.includes(post.number)}
-          showOriginal={
-            post.needsTranslation ||
-            floorLangChoice[post.number] === "orig"
-          }
-          translating={floorTranslating.has(post.number) || post.translating}
-          translateFailed={floorTranslateFailed.has(post.number)}
-          onToggleFavorite={onToggleFavorite}
-          onChooseLang={onChooseLang}
-          onJumpFloor={onJumpFloor}
-        />
-      ))}
+      {posts.slice(0, shownFloors).map((post) => {
+        const annotations = annotationsByFloor.get(post.number);
+        return (
+          <div key={post.number}>
+            <PostFloor
+              post={post}
+              maxFloor={maxFloor}
+              highlighted={highlightedPost === post.number}
+              withAnnotations={!!annotations && annotations.length > 0}
+              favorited={favoriteFloors.includes(post.number)}
+              showOriginal={
+                post.needsTranslation ||
+                floorLangChoice[post.number] === "orig"
+              }
+              translating={floorTranslating.has(post.number) || post.translating}
+              translateFailed={floorTranslateFailed.has(post.number)}
+              onToggleFavorite={onToggleFavorite}
+              onChooseLang={onChooseLang}
+              onJumpFloor={onJumpFloor}
+            />
+            {/* 评注挂在这楼下面：缩进对齐楼层正文（头像列宽），
+                与信息流卡片评注同款实底框，楼号引用照样可点跳楼。
+                评注与这楼之间不加横线，线只在这一组底下、隔开
+                下一楼。 */}
+            {annotations && annotations.length > 0 && (
+              <div className="space-y-2 border-b border-[var(--border)] px-4 pb-3.5">
+                {annotations.map((msg) => (
+                  <div key={msg.id} className="ml-[46px]">
+                    <AnnotationBubble
+                      msg={msg}
+                      maxFloor={maxFloor}
+                      highlighted={highlightedAnnotation === msg.id}
+                      onJumpFloor={onJumpFloor}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </>
   );
 });
@@ -5784,7 +6010,8 @@ const ThreadFab = memo(function ThreadFab({
 // 查询每带回一份新数据就过一遍，渲染时推导、落地那一帧生效。
 // 整份生效只给：首份/换语言、正在等的落地（拉楼/等目标楼/跳楼/
 // 落末尾）、楼层未齐补齐的那一次跃变、正文抓回。其余只放行讨论
-// 追加（新回复/草稿/评注/状态变化）、自己刚发出的那楼、收藏状态
+// 追加（新回复/草稿/状态变化、挂末尾楼下的新评注）、自己刚发出
+// 的那楼、收藏状态
 // 与点译的那一楼；标题/页眉楼数/已有楼层/底部槽位判定冻在原地。
 // 以前楼层未齐（postsComplete=false）期间每一趟重取都整份生效：
 // 活跃帖楼数常被巡帖抬到缓存之上、长期未齐，帖子里聊天/拟稿/
@@ -5908,7 +6135,19 @@ function mergeThreadSnapshot(
   // 讨论/共识按内容稳定化：第二趟重取（推送与轮询叠一趟、拟稿
   // 命令执行再失效一趟）内容没变就留旧引用，气泡只追加真新行；
   // 可见内容全没变直接返回旧快照，整棵帖子页不重渲。
-  const discussion = stabilizeDiscussion(prev.discussion, incoming.discussion);
+  // 新评注不推走阅读位置：锚点在已显示末尾楼（或更后，楼还没
+  // 显示时分组先不摆）才放行——它只在帖子尾巴上长，不动正在读
+  // 的地方；锚点落在已显示楼层中间（评注在途时他已拉了新楼）
+  // 先扣下，等下次整份生效（拉新楼/跳楼/重进）再摆上，不在眼
+  // 前插一块把下面内容顶走。聊天开着主页面冻结时同样扣下，收
+  // 起解冻那一帧再按同一规矩放行。
+  const prevDiscussionIds = new Set(prev.discussion.map((d) => d.id));
+  const incomingDiscussion = incoming.discussion.filter((d) => {
+    if (d.kind !== "annotation" || prevDiscussionIds.has(d.id)) return true;
+    if (opts.frozen) return false;
+    return d.annotationFloor !== null && d.annotationFloor >= prevMax;
+  });
+  const discussion = stabilizeDiscussion(prev.discussion, incomingDiscussion);
   const consensusProposal = stabilizeConsensusProposal(
     prev.consensusProposal,
     incoming.consensusProposal,
@@ -5945,6 +6184,7 @@ const ThreadView = memo(function ThreadView({
   bbsId,
   seed,
   targetPost,
+  targetAnnotation,
   targetBottom,
   openChat,
   mainFrozen,
@@ -5957,6 +6197,9 @@ const ThreadView = memo(function ThreadView({
   bbsId: number;
   seed: ThreadSeed | null;
   targetPost: number | null;
+  // 点信息流评注进来要落的那条评注 id（targetPost 是它挂的楼，
+  // 作分段/补楼落点）；落位认评注本身并高亮它。
+  targetAnnotation: number | null;
   targetBottom: boolean;
   openChat: boolean;
   // App 的统一冻结门控：聊天打开/输入中，帖子主页面更新排队，
@@ -6061,6 +6304,9 @@ const ThreadView = memo(function ThreadView({
     `muse-cha-shui-jian:landing-moved:${bbsId}:${floor}`;
   const landingRef = useRef<{
     floor: number;
+    // 落点是评注本身时记它的 id：保位认评注元素，不认它挂的楼，
+    // 不然补楼落地保位会把画面拽回楼顶、评注又沉到下面。
+    annotationId: number | null;
     top: number | null;
     userMoved: boolean;
     pending: boolean;
@@ -6068,12 +6314,13 @@ const ThreadView = memo(function ThreadView({
     targetPost !== null
       ? {
           floor: targetPost,
+          annotationId: targetAnnotation,
           top: null,
           userMoved: restored && storageGet(landingMovedKey(targetPost)) === "1",
           pending: true,
         }
       : targetBottom
-        ? { floor: 0, top: null, userMoved: false, pending: true }
+        ? { floor: 0, annotationId: null, top: null, userMoved: false, pending: true }
         : null,
   );
   const expectedScrollRef = useRef<number | null>(null);
@@ -6137,6 +6384,7 @@ const ThreadView = memo(function ThreadView({
     expectedScrollRef.current = scroller.scrollTop;
     landingRef.current = {
       floor,
+      annotationId: null,
       top: el.getBoundingClientRect().top,
       userMoved: false,
       pending: false,
@@ -6153,8 +6401,35 @@ const ThreadView = memo(function ThreadView({
     });
     return true;
   };
+  // 落到评注本身（点信息流评注进来）：评注框顶对齐视口（scroll-mt
+  // 让开页眉），保位锚记评注元素；它挂的那楼只作分段/补楼落点。
+  const landOnAnnotation = (annotationId: number, floor: number) => {
+    const el = document.getElementById(`annotation-${annotationId}`);
+    if (!el) return false;
+    programmaticScrollRef.current = true;
+    el.scrollIntoView({ behavior: "auto", block: "start" });
+    const scroller = scrollContainer(rootRef.current);
+    expectedScrollRef.current = scroller.scrollTop;
+    landingRef.current = {
+      floor,
+      annotationId,
+      top: el.getBoundingClientRect().top,
+      userMoved: false,
+      pending: false,
+    };
+    recordViewportAnchor();
+    setNotice((prev) => (prev === t("拉最新楼中…") ? "" : prev));
+    requestAnimationFrame(() => {
+      expectedScrollRef.current = scroller.scrollTop;
+      programmaticScrollRef.current = false;
+    });
+    return true;
+  };
   const [waitingForTarget, setWaitingForTarget] = useState(false);
   const [highlightedPost, setHighlightedPost] = useState<number | null>(null);
+  const [highlightedAnnotation, setHighlightedAnnotation] = useState<number | null>(
+    null,
+  );
   // 跳楼/落末尾待落点（声明提前：冻结快照合并在渲染时推导，要读
   // 这两个等待状态判定整份生效，见下方 data 推导）。
   const [pendingJump, setPendingJump] = useState<number | null>(null);
@@ -6390,17 +6665,19 @@ const ThreadView = memo(function ThreadView({
     };
   }, [bbsId]);
 
-  // 评注等待账：requestAnnotation 派出去那一刻记下，聊天展开时
-  // 据此慢轮询带回评注（十分钟期限，同服务端 pending 窗口）。
-  // 评注落地服务端不再推失效惊动正读的帖子页（后台评分一趟趟
-  // 落地、逐帖推本帖失效，是停留久了反复重画的一条主线）：
-  // 聊天开着靠这里轮询，收着就静默落库、点开聊天时失效带回。
+  // 评注等待账：requestAnnotation 派出去那一刻记下，帖子页开着
+  // 据此慢轮询带回评注挂到末尾楼下（十分钟期限，同服务端
+  // pending 窗口）。评注落地服务端不再推失效惊动正读的帖子页
+  // （后台评分一趟趟落地、逐帖推本帖失效，是停留久了反复重画
+  // 的一条主线）：开着这帖靠这里轮询，没开就静默落库、下次进
+  // 帖摆在锚点楼下。
   const [annotationWaitSince, setAnnotationWaitSince] = useState<number | null>(null);
   // 帖子页冻结快照（同信息流 mergeFeedSnapshot 口径）：正在读的
   // 楼层/标题/页眉楼数/底部槽位整份冻结，后台变化（巡帖抬楼数、
   // 静默翻译给楼层加译文开关、评注/分数落地）随任何一次重取
   // 搭车回来都不许原地换掉眼前内容；只放行他正等/亲手触发
-  // 的：讨论新回复/草稿/评注追加、自己刚发出的那楼、收藏
+  // 的：讨论新回复/草稿追加、挂末尾楼下的新评注、自己刚发出
+  // 的那楼、收藏
   // 状态、点译的那一楼、拉楼/等目标楼/跳楼落地、楼层未齐补齐、
   // 正文抓回、换语言。合并在渲染时推导（同信息流 derivedFeed 口径，
   // 见下方 data）：数据落地那一帧就画合并后的样子，回复气泡与等待
@@ -6442,9 +6719,10 @@ const ThreadView = memo(function ThreadView({
     // 只等正在等的东西且都有期限（仓库 04da861 停留不刷新）：
     // 等回复/拟稿一刻钟、等目标楼与拉楼三分钟（各自超时清掉）、
     // 发帖中一刻钟；最后一句是他说的也只等一刻钟，不为旧讨论
-    // 无限轮询。评注只在聊天展开时慢轮询（派发账 annotationWaitSince
-    // 或服务端 pending，十分钟到期停；收起时评注静默落库、点开
-    // 聊天失效带回，不靠服务端推送惊动正读的页面）。
+    // 无限轮询。评注在帖子页开着时慢轮询（派发账 annotationWaitSince
+    // 或服务端 pending，十分钟到期停；落地挂末尾楼下不推阅读
+    // 位置，锚点在中间的合并扣下等整份生效，聊天开着主页面冻
+    // 结同样排队；不靠服务端推送惊动正读的页面）。
     // 服务端失效推送已停（全闪共同触发，见服务端
     // invalidateQueries 处证据链）：回复/草稿/发帖落地靠 1.5 秒
     // 轮询带回，等目标楼/拉楼 4 秒（整串数据重些）；新楼只在查
@@ -6485,8 +6763,7 @@ const ThreadView = memo(function ThreadView({
         d.discussion.some(
           (m) => m.kind === "annotation" && m.createdAt >= annotationWaitSince,
         );
-      return chatOpen &&
-        !annotationArrived &&
+      return !annotationArrived &&
         (d.annotationPending ||
           (annotationWaitSince !== null && now - annotationWaitSince < 10 * 60_000))
         ? 15000
@@ -6620,6 +6897,31 @@ const ThreadView = memo(function ThreadView({
     }
     return prefix;
   }, [data?.posts, paperExcerpt, floorLangChoice, showAllCached]);
+  // 评注分组到楼：锚点是它覆盖的那批楼的最后一楼，摆在那楼下
+  // 面。锚点楼不在已显示楼层里（25ch 中间楼没拉、楼层未齐只画
+  // 连续段）挂它下面最近的已显示楼；锚点还在已显示范围之后且
+  // 楼没齐先不摆，楼补齐整份生效时自然出现；楼已齐锚点却超过
+  // 缓存末尾（楼被删之类）挂最后一楼，不让评注没处落。无锚点
+  // 的旧行（迁移已回填，理论上没有）挂已显示末尾。
+  const annotationsByFloor = useMemo(() => {
+    const map = new Map<number, DiscussionMsg[]>();
+    if (visiblePosts.length === 0) return map;
+    const maxVisible = visiblePosts[visiblePosts.length - 1]?.number ?? 0;
+    for (const m of data?.discussion ?? []) {
+      if (m.kind !== "annotation") continue;
+      const anchor = m.annotationFloor ?? maxVisible;
+      if (anchor > maxVisible && !data?.postsComplete) continue;
+      let target = visiblePosts[0]?.number ?? 1;
+      for (const post of visiblePosts) {
+        if (post.number <= anchor) target = post.number;
+        else break;
+      }
+      const list = map.get(target);
+      if (list) list.push(m);
+      else map.set(target, [m]);
+    }
+    return map;
+  }, [data?.discussion, data?.postsComplete, visiblePosts]);
   postsLenRef.current = visiblePosts.length;
   // 落点楼在缓存里就把全貌开关闩上：落点消费后 targetPost 清空，
   // 楼层不能从全貌缩回连续段。
@@ -6785,11 +7087,16 @@ const ThreadView = memo(function ThreadView({
     visibleDiscussionCount > seenDiscussionCountRef.current;
 
   // 引用稳定，聊天滚动 effect 只在真有新消息时跑，轮询不拽滚动。
+  // 聊天框只留真聊天与草稿卡：评注在它覆盖的最后一楼下，
+  // action 行是界面命令，都不进聊天历史。
   const chatMessages = useMemo(
-    () => (data?.discussion ?? []).filter((m) => m.kind !== "action"),
+    () =>
+      (data?.discussion ?? []).filter(
+        (m) => m.kind === "chat" || m.kind === "draft",
+      ),
     [data?.discussion],
   );
-  useChatScroll(historyRef, chatOpen, Boolean(data), chatMessages);
+  useChatScroll(historyRef, chatOpen, Boolean(data), chatMessages, String(bbsId));
   useChatTimingRender(bbsId, chatOpen, chatMessages);
   useBubbleLandingGeometry(bbsId, chatOpen, chatMessages, historyRef, dockRef);
 
@@ -7011,8 +7318,13 @@ const ThreadView = memo(function ThreadView({
       } else {
         // 同步落位，不等下一帧：以前 requestAnimationFrame 里跳，
         // 先画一遍帖子头/整串顶部再跳到目标楼，加载完成那一刻
-        // 整页重画一遍，就是他这次报的。
-        if (landOnPost(targetPost)) setHighlightedPost(targetPost);
+        // 整页重画一遍，就是他这次报的。点评注进来的落评注本身
+        // 并高亮它；评注已不在串里（重评换了新条）退回落它挂的楼。
+        if (targetAnnotation !== null && landOnAnnotation(targetAnnotation, targetPost)) {
+          setHighlightedAnnotation(targetAnnotation);
+        } else if (landOnPost(targetPost)) {
+          setHighlightedPost(targetPost);
+        }
         // 跳到了就清掉目标：之后重载按读到的位置恢复，不再拽回这一楼。
         onTargetConsumed();
       }
@@ -7041,7 +7353,7 @@ const ThreadView = memo(function ThreadView({
     }
     // fetchPosts 是稳定的 mutation 对象，不进依赖免得重复派。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetPost, data, bbsId, effectiveShownFloors]);
+  }, [targetPost, targetAnnotation, data, bbsId, effectiveShownFloors]);
 
   // 点评论图标进来：落到最后一楼。整串还没同步齐就先落到已有的底部，
   // 同时去拿整串，拿回来再落到真正的最后一楼并亮一下；等的时候他
@@ -7067,6 +7379,7 @@ const ThreadView = memo(function ThreadView({
           if (el) {
             landingRef.current = {
               floor: last.number,
+              annotationId: null,
               top: el.getBoundingClientRect().top,
               userMoved: false,
               pending: false,
@@ -7105,7 +7418,10 @@ const ThreadView = memo(function ThreadView({
   useLayoutEffect(() => {
     const landing = landingRef.current;
     if (!landing || landing.userMoved || landing.pending || landing.top === null) return;
-    const el = document.getElementById(`post-${landing.floor}`);
+    const el =
+      (landing.annotationId !== null
+        ? document.getElementById(`annotation-${landing.annotationId}`)
+        : null) ?? document.getElementById(`post-${landing.floor}`);
     if (!el) return;
     const delta = el.getBoundingClientRect().top - landing.top;
     if (Math.abs(delta) > 0.5) {
@@ -7147,6 +7463,11 @@ const ThreadView = memo(function ThreadView({
     const timer = setTimeout(() => setHighlightedPost(null), 2600);
     return () => clearTimeout(timer);
   }, [highlightedPost]);
+  useEffect(() => {
+    if (highlightedAnnotation === null) return;
+    const timer = setTimeout(() => setHighlightedAnnotation(null), 2600);
+    return () => clearTimeout(timer);
+  }, [highlightedAnnotation]);
 
   // 跳到某一楼并高亮（仓库 jumpFloor）：收起浮坞、滚到那楼。
   // 只认明确动作：已发草稿的落款点它跳过去、引用楼号、聊天
@@ -7171,7 +7492,13 @@ const ThreadView = memo(function ThreadView({
     if (chatOpen) closeChat();
     else setChatOpen(false);
     // 明说跳哪楼就是新落点：锚点换到这楼，等楼期间手动滚走作废。
-    landingRef.current = { floor: number, top: null, userMoved: false, pending: true };
+    landingRef.current = {
+      floor: number,
+      annotationId: null,
+      top: null,
+      userMoved: false,
+      pending: true,
+    };
     storageSet(landingMovedKey(number), null);
     if (!data?.posts.some((p) => p.number === number)) {
       setPendingJump(number);
@@ -7234,6 +7561,7 @@ const ThreadView = memo(function ThreadView({
       const el = document.getElementById(`post-${last.number}`);
       landingRef.current = {
         floor: last.number,
+        annotationId: null,
         top: el ? el.getBoundingClientRect().top : null,
         userMoved: false,
         pending: !data.postsComplete,
@@ -7427,24 +7755,26 @@ const ThreadView = memo(function ThreadView({
       .requestAnnotation({ bbsId })
       .then((result) => {
         if (!result.dispatched) return;
-        // 记下等待账：聊天展开时慢轮询带回评注，收起时不轮询、
-        // 评注静默落库等点开聊天。派发本身不失效重取——pending
+        // 记下等待账：帖子页开着慢轮询带回评注挂末尾楼下。派发
+        // 本身不失效重取——pending
         // 翻转是不可见状态，不值得让正读的页面多重取一遍。
         setAnnotationWaitSince(Date.now());
       })
       .catch(() => {});
   }, [data?.annotationNeeded, bbsId]);
-  // 评注落地（等待账之后追加进讨论）就清账停轮询，不等十分钟到期。
+  // 评注落地（等待账之后追加进讨论）就清账停轮询，不等十分钟
+  // 到期。认原始查询数据不认冻结快照：锚点在中间/聊天冻结时
+  // 评注被合并扣下，快照里没有，清账不能等它摆上才停轮询。
   useEffect(() => {
-    if (annotationWaitSince === null || !data) return;
+    if (annotationWaitSince === null || !thread.data) return;
     if (
-      data.discussion.some(
+      thread.data.discussion.some(
         (m) => m.kind === "annotation" && m.createdAt >= annotationWaitSince,
       )
     ) {
       setAnnotationWaitSince(null);
     }
-  }, [annotationWaitSince, data]);
+  }, [annotationWaitSince, thread.data]);
   // 后台翻译静默落库、不推失效（停留不重画）。进帖也不再重取
   // 一次追译文：缓存先画原文、重取回来整页换成译文，就是进帖
   // 后那一下全部重画。后台已译好的点那楼「翻译」即带回（服务端
@@ -7719,6 +8049,7 @@ const ThreadView = memo(function ThreadView({
       if (seedPostsCount > 0) {
         landingRef.current = {
           floor: seedPostsCount,
+          annotationId: null,
           top: null,
           userMoved: false,
           pending: true,
@@ -7765,9 +8096,9 @@ const ThreadView = memo(function ThreadView({
   const onOpenChatPanel = useCallback(() => {
     setDockAnimate(true);
     setChatOpen(true);
-    // 点开聊天是明确动作：静默落库的评注/共识状态这时失效带回
-    // （后台落地不推页面，见 saveAnnotation）。合并快照只放行
-    // 讨论追加，楼层与页眉不动。
+    // 点开聊天是明确动作：静默落库的共识状态这时失效带回（后台
+    // 落地不推页面，见 saveAnnotation；评注在楼下、帖子页轮询
+    // 带回，不靠开聊天）。合并快照只放行讨论追加，楼层页眉不动。
     invalidateThread();
     // 等待回复时输入框禁用，focus 不动，只展开面板看讨论。
     if (!thinking) requestAnimationFrame(() => composerRef.current?.focus());
@@ -7842,9 +8173,11 @@ const ThreadView = memo(function ThreadView({
         <section aria-label={t("帖子楼层")} className="mt-2">
           <PostFloors
             posts={visiblePosts}
+            annotationsByFloor={annotationsByFloor}
             maxFloor={card?.postsCount ?? visiblePosts.length}
             shownFloors={effectiveShownFloors}
             highlightedPost={highlightedPost}
+            highlightedAnnotation={highlightedAnnotation}
             favoriteFloors={favoriteFloorsStable}
             floorLangChoice={floorLangChoice}
             floorTranslating={floorTranslating}
@@ -8029,10 +8362,9 @@ const ThreadView = memo(function ThreadView({
                   >
                     {/* Muse的气泡整宽，与稿件框、输入框同一条边线
                         （仓库 0ceb9a5）：不再留头像列顶窄内容，
-                        代码块随气泡整宽。主人气泡仍靠右限宽。评注
-                        就是聊天历史里的一条（kind=annotation），按
-                        它写下的时间排在流里；重评追加新版，原评注
-                        留在原位，不再钉在顶部被新版顶掉。 */}
+                        代码块随气泡整宽。主人气泡仍靠右限宽。聊天
+                        只留真聊天与草稿卡；评注不在这里，落在它
+                        覆盖的那批楼的最后一楼下。 */}
                     <DiscussionList
                       logBbsId={bbsId}
                       messages={chatMessages}

@@ -182,10 +182,13 @@ export const discussions = sqliteTable("discussions", {
   author: text("author", { enum: ["user", "muse"] }).notNull(),
   // action 行是模型解读主人最后一句产出的结构化界面命令（仓库
   // b35289b），body 存 JSON，界面轮询到执行一次，不渲染成气泡。
-  // annotation 行是Muse对这帖的评注本身：评注就是聊天历史里的一
-  // 条，重评追加新的一条、原评注留在原位不删（threads.annotation
+  // annotation 行是Muse对这帖的评注本身：不进聊天历史，落在它
+  // 覆盖的那批楼的最后一楼下（annotationFloor 记锚点楼号，
+  // 2026-12-28 他定；一条评注评多楼就挂其中最后一楼），重评
+  // 追加新的一条、原评注留在它那楼下不删（threads.annotation
   // 只存当前版供卡片与增量重评对照）。它不是聊天回复：不计聊过
-  // 数、不亮未读点、不结束等待。
+  // 数、不亮未读点、不结束等待。聊天上下文仍带评注行（她记得
+  // 自己评过什么），只是界面不摆进聊天框。
   kind: text("kind", { enum: ["chat", "draft", "action", "annotation"] })
     .notNull()
     .default("chat"),
@@ -203,6 +206,10 @@ export const discussions = sqliteTable("discussions", {
   // 认同一轮、turnSeq 认第几条（重试同 turnId+turnSeq 不重复
   // 落），moreComing=1 表示后面还有补条、界面等待态保持到末条
   // （moreComing=0）或超时。旧行三列为空/0，按一条结束读。
+  // 评注锚点楼号（kind=annotation 才有）：这条评注覆盖的那批
+  // 楼的最后一楼，界面把评注摆在那楼下面。存量由迁移按落地
+  // 时刻回填（最新一条认正式评游标）。
+  annotationFloor: integer("annotation_floor"),
   turnId: text("turn_id"),
   turnSeq: integer("turn_seq"),
   moreComing: integer("more_coming").notNull().default(0),
