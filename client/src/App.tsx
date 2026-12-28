@@ -1290,6 +1290,14 @@ function useCloseOnOutsideTap(
 // 这里管画面侧两件：主页面滚动锁住（面板外滑动/键盘顶起都不
 // 拽主页面），面板高度开时量定锁死（气泡追加只在历史区内滚，
 // 面板不再一格格长高盖住主页面）。关聊天/转屏才重新量。
+// 量高认时机（2026-12-28 他截图：面板只露最后一条气泡和输入
+// 框，历史区被压扁）：打开那一帧真数据可能还没回来（快照缺失
+// /未落盘、点卡片聊聊进帖数据在拉），历史区是空的，量到的矮
+// 高度锁死后数据回来也不长。真数据回来前不量，面板走自然高
+// 度；数据到位那一帧气泡整段进来、面板长到应有高度，再量定。
+// 视口后到同理：重载恢复/键盘压矮时量偏矮，iframe 撑满/键盘
+// 收起触发 resize，按应有高度只长不缩补回（封顶历史区上限）；
+// 气泡追加不触发 resize，面板不随追加长高，冻结原则不动。
 function useFreezeMainScroll(open: boolean) {
   useEffect(() => {
     if (!open) return;
@@ -1308,6 +1316,8 @@ function useFreezeMainScroll(open: boolean) {
 function useLockedPanelHeight(
   open: boolean,
   panelRef: RefObject<HTMLElement | null>,
+  historyRef: RefObject<HTMLElement | null>,
+  ready: boolean,
 ) {
   const [height, setHeight] = useState<number | null>(null);
   useLayoutEffect(() => {
@@ -1315,15 +1325,33 @@ function useLockedPanelHeight(
       if (height !== null) setHeight(null);
       return;
     }
-    if (height === null && panelRef.current)
+    if (height === null && ready && panelRef.current)
       setHeight(panelRef.current.offsetHeight);
-  }, [open, height, panelRef]);
+  }, [open, height, ready, panelRef]);
   useEffect(() => {
     if (!open) return;
     const onRotate = () => setHeight(null);
+    const onResize = () => {
+      const panel = panelRef.current;
+      const history = historyRef.current;
+      if (!panel || !history) return;
+      const cap = parseFloat(getComputedStyle(history).maxHeight);
+      if (!Number.isFinite(cap)) return;
+      const wanted =
+        panel.offsetHeight -
+        history.clientHeight +
+        Math.min(history.scrollHeight, cap);
+      setHeight((prev) =>
+        prev !== null && wanted > prev + 1 ? Math.round(wanted) : prev,
+      );
+    };
     window.addEventListener("orientationchange", onRotate);
-    return () => window.removeEventListener("orientationchange", onRotate);
-  }, [open]);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("orientationchange", onRotate);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [open, panelRef, historyRef]);
   return height;
 }
 
@@ -4845,7 +4873,6 @@ const FeedChat = memo(function FeedChat({
   const [savedHintsLocal, setSavedHintsLocal] = useState<Set<string>>(new Set());
   const historyRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
-  const panelHeight = useLockedPanelHeight(open, panelRef);
   // 历史区只画最近一段（随处聊攒了几十条、里面还有千字拟稿
   // 全文，整段 19k px 全量挂在 DOM 里，重渲与内存都贵，也是
   // webview 被回收重载的嫌疑之一）：默认最近 30 条，点「看更
@@ -4985,6 +5012,15 @@ const FeedChat = memo(function FeedChat({
   const effectiveHistoryWindow =
     historyWindow +
     Math.max(0, messages.length - (historyBaseCountRef.current ?? messages.length));
+  // 面板高度等真数据回来再量定（见 useLockedPanelHeight 注释）：
+  // 快照首帧面板自然高度已对，真数据回来量定锁死；快照缺失时
+  // 空面板不锁，数据到位长到应有高度再锁，不压扁历史区。
+  const panelHeight = useLockedPanelHeight(
+    open,
+    panelRef,
+    historyRef,
+    chat.data !== undefined,
+  );
   const lastMsg = messages[messages.length - 1];
   // 双系统：第一条已落地但补条在途（moreComing），重载后也算
   // 还在等——输入保持停用、占位说还在核对，末条到或超时放开。
@@ -5673,7 +5709,9 @@ const ThreadFab = memo(function ThreadFab({
   onOpenChat: () => void;
 }) {
   return (
-    <div className="fixed inset-x-0 bottom-0 z-30 pb-safe">
+    // 容器与提示气泡不吃点击（同画像面板 ↑↓ 那套）：只有钮本身
+    // 可点，提示层/整宽容器不挡帖子、更不挡 ↓。
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 pb-safe">
       <div className="mx-auto flex w-full max-w-2xl flex-col items-end gap-2 px-4 pb-4">
         {notice && (
           <p
@@ -5694,7 +5732,7 @@ const ThreadFab = memo(function ThreadFab({
             onClick={onJumpTop}
             aria-label={t("回到帖子头")}
             title={t("回到帖子头")}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[17px] leading-none text-[var(--gold)] shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
+            className="pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[17px] leading-none text-[var(--gold)] shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
           >
             <span aria-hidden>↑</span>
           </button>
@@ -5705,7 +5743,7 @@ const ThreadFab = memo(function ThreadFab({
             onClick={onJumpBottom}
             aria-label={t("到帖子末尾")}
             title={t("到帖子末尾")}
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[17px] leading-none text-[var(--gold)] shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
+            className="pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] text-[17px] leading-none text-[var(--gold)] shadow-[0_6px_20px_rgba(0,0,0,0.45)]"
           >
             <span aria-hidden>↓</span>
           </button>
@@ -5722,7 +5760,7 @@ const ThreadFab = memo(function ThreadFab({
           }
           aria-expanded={false}
           aria-controls="thread-chat-panel"
-          className={`relative h-[54px] w-[54px] shrink-0 rounded-full border border-[var(--border)] shadow-[0_6px_20px_rgba(0,0,0,0.45)] ${animate ? "animate-[fab-in_220ms_ease-out]" : ""}`}
+          className={`pointer-events-auto relative h-[54px] w-[54px] shrink-0 rounded-full border border-[var(--border)] shadow-[0_6px_20px_rgba(0,0,0,0.45)] ${animate ? "animate-[fab-in_220ms_ease-out]" : ""}`}
         >
           <Avatar name={deployment.museName} seed="muse" size={54} />
           {hasUnreadReply ? (
@@ -6278,7 +6316,6 @@ const ThreadView = memo(function ThreadView({
     onChatOpenChange(chatOpen);
   }, [chatOpen, onChatOpenChange]);
   useFreezeMainScroll(chatOpen);
-  const dockHeight = useLockedPanelHeight(chatOpen, dockRef);
   useEffect(() => {
     storageSet(
       `muse-cha-shui-jian:revise:${bbsId}`,
@@ -6515,6 +6552,14 @@ const ThreadView = memo(function ThreadView({
     if (!mainFrozen) displayedLangRef.current = derived.lang;
     pendingFloorTranslationRef.current = derived.pendingFloors;
   }, [thread.data, lang, mainFrozen]);
+  // 面板高度等真数据回来再量定（同随处聊，见 useLockedPanelHeight
+  // 注释）：点卡片聊聊进帖时讨论还在拉，空面板先不锁。
+  const dockHeight = useLockedPanelHeight(
+    chatOpen,
+    dockRef,
+    historyRef,
+    thread.data !== undefined,
+  );
   // 标题跟着主楼的语言选择走（标题是主楼的题头）：主楼切回
   // 原文，标题也切回原文；别的楼各切各的，不动标题。
   const mainPost = data?.posts.find((post) => post.number === 1);
@@ -6755,6 +6800,9 @@ const ThreadView = memo(function ThreadView({
     onSuccess: (result) => {
       if (!result.dispatched) {
         setWaitingForTarget(false);
+        // 派发失败待落末尾一并作废：人已停在当前底部，楼后来
+        // 巡帖补齐也不许隔很久突然把他拽到底，再点 ↓/底部钮重来。
+        setPendingBottom(false);
         setNotice(t("没派出去，再点一次。"));
       } else {
         // 拿整串也算查过楼，记进共用冷却，落地后不紧接着静默重查。
@@ -6769,6 +6817,7 @@ const ThreadView = memo(function ThreadView({
     },
     onError: () => {
       setWaitingForTarget(false);
+      setPendingBottom(false);
       setNotice(t("没派出去，再点一次。"));
     },
   });
@@ -7170,31 +7219,24 @@ const ThreadView = memo(function ThreadView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingJump, data, shownFloors, revealCached, effectiveShownFloors]);
-  // ↓ 落末尾完成（仓库 adf4f41）：整串齐了且分段渲完那一帧，
-  // 画之前停到帖子末尾——不是最后一楼的开头，单楼长文点 ↓
-  // 不再等于回开头。落点锚记最后一楼，之后补楼/槽位变化按
-  // 偏移保位；手动滚走过就不强拉。
-  useLayoutEffect(() => {
-    if (!pendingBottom || !data) return;
-    if (!data.postsComplete) return;
-    if (effectiveShownFloors < data.posts.length) {
-      setShownFloors(data.posts.length);
-      return;
-    }
-    setPendingBottom(false);
-    setWaitingForTarget(false);
-    if (landingRef.current?.userMoved) return;
+  // 停到当前已加载底部（↓ 点下那一刻与新楼到达跟随共用）：
+  // 不是最后一楼的开头，单楼长文点 ↓ 不等于回开头。落点锚记
+  // 已渲的最后一楼；楼还没齐锚保持 pending，保位 effect 不
+  // 跟跟随打架，齐了才落定按偏移保位。
+  const landAtCurrentBottom = () => {
+    if (!data) return;
     const scroller = scrollContainer(rootRef.current);
     setScrollerTop(scroller.scrollHeight);
     setNearBottom(true);
-    const last = data.posts[data.posts.length - 1];
+    const last =
+      visiblePosts[visiblePosts.length - 1] ?? data.posts[data.posts.length - 1];
     if (last) {
       const el = document.getElementById(`post-${last.number}`);
       landingRef.current = {
         floor: last.number,
         top: el ? el.getBoundingClientRect().top : null,
         userMoved: false,
-        pending: false,
+        pending: !data.postsComplete,
       };
       if (el) {
         viewportAnchorRef.current = {
@@ -7203,10 +7245,38 @@ const ThreadView = memo(function ThreadView({
         };
       }
     }
-    setNotice((prev) => (prev === t("拉最新楼中…") ? "" : prev));
-    // setScrollerTop 只动 ref/DOM，不进依赖。
+  };
+  // ↓ 落末尾（仓库 adf4f41）：已加载的楼先全渲出来（分段/连续
+  // 段扩完下一帧），画之前停到当前底部——楼还没拉齐也立刻停
+  // 过去，不再只记待落点原地不动、只冒一句「拉最新楼中…」
+  // （他实况：拉新楼中点 ↓ 没用）。楼没齐 pendingBottom 留着，
+  // 新楼一到 data 变、这 effect 再跑跟随到新底部，整串齐了
+  // 才收尾清等待与提示；手动滚走过就不强拉，齐了照样收尾。
+  useLayoutEffect(() => {
+    if (!pendingBottom || !data) return;
+    const loadedCount = data.postsComplete ? data.posts.length : visiblePosts.length;
+    if (effectiveShownFloors < loadedCount) {
+      setShownFloors(loadedCount);
+      return;
+    }
+    if (landingRef.current?.userMoved) {
+      if (data.postsComplete) {
+        setPendingBottom(false);
+        setWaitingForTarget(false);
+        setNotice((prev) => (prev === t("拉最新楼中…") ? "" : prev));
+      }
+      return;
+    }
+    landAtCurrentBottom();
+    if (data.postsComplete) {
+      setPendingBottom(false);
+      setWaitingForTarget(false);
+      setNotice((prev) => (prev === t("拉最新楼中…") ? "" : prev));
+    }
+    // landAtCurrentBottom/setScrollerTop 只动 ref/DOM 与已列状态，
+    // 不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingBottom, data, effectiveShownFloors]);
+  }, [pendingBottom, data, effectiveShownFloors, visiblePosts]);
   // 等目标楼也有期限（仓库 04da861）：三分钟还没落地多半任务
   // 没跑起来，停轮询、底部给重试，不为一楼一直刷页面。楼后来
   // 真到了，目标楼 effect 照常落位（jumpedToRef 还没记）。
@@ -7636,50 +7706,44 @@ const ThreadView = memo(function ThreadView({
   const jumpBottomRef = useRef<() => void>(() => {});
   jumpBottomRef.current = () => {
     // ↓ 到帖子末尾（仓库 adf4f41），不是最后一楼的开头：只有
-    // 一楼的长文（报刊）跳最后一楼等于回开头。楼齐且分段渲完
-    // 直接停到末尾；分段没渲完先整串渲；楼还没拉齐记下待落
-    // 末尾去补整串，落地那一帧停在末尾（pendingBottom 的
-    // layout effect），等的时候手动滚走不强拉。
-    if (!data || !card || data.posts.length === 0) return;
+    // 一楼的长文（报刊）跳最后一楼等于回开头。点下先停到当前
+    // 已加载底部（分段没渲完先扩段，pendingBottom 的 layout
+    // effect 扩完再停一次）；楼还没拉齐同时去补整串、记下待落
+    // 末尾，新楼到达跟随到底，等的时候手动滚走不强拉。以前楼
+    // 没齐只记待落点派拉楼就 return，画面纹丝不动只冒提示，
+    // 拉新楼中点 ↓ 就像没用（他实况）。
+    if (!data || !card) {
+      // 首份数据还没回来 ↓ 已按卡片快照露面：先记下待落末尾，
+      // 数据一到 effect 停到已加载底部，楼没齐进帖补楼在途、
+      // 到达跟随，不空点。
+      if (seedPostsCount > 0) {
+        landingRef.current = {
+          floor: seedPostsCount,
+          top: null,
+          userMoved: false,
+          pending: true,
+        };
+        setPendingBottom(true);
+        setWaitingForTarget(true);
+        setNotice(t("拉最新楼中…"));
+      }
+      return;
+    }
+    if (data.posts.length === 0) return;
     if (chatOpen) closeChat();
     else setChatOpen(false);
-    const last = data.posts[data.posts.length - 1];
-    landingRef.current = {
-      floor: last?.number ?? card.postsCount,
-      top: null,
-      userMoved: false,
-      pending: true,
-    };
+    const loadedCount = data.postsComplete ? data.posts.length : visiblePosts.length;
+    if (effectiveShownFloors < loadedCount) setShownFloors(loadedCount);
+    // 立刻停到当前底部：待落末尾本就挂着、他滚开又点 ↓ 时
+    // 状态没翻转、effect 不重跑，靠这里这一停才有反应。
+    landAtCurrentBottom();
+    setPendingBottom(true);
     if (!data.postsComplete) {
-      setPendingBottom(true);
       setWaitingForTarget(true);
       setNotice(t("拉最新楼中…"));
-      fetchPosts.mutate();
-      return;
-    }
-    if (effectiveShownFloors < data.posts.length) {
-      setShownFloors(data.posts.length);
-      setRevealCached(true);
-      setPendingBottom(true);
-      return;
-    }
-    const scroller = scrollContainer(rootRef.current);
-    setScrollerTop(scroller.scrollHeight);
-    setNearBottom(true);
-    if (last) {
-      const el = document.getElementById(`post-${last.number}`);
-      landingRef.current = {
-        floor: last.number,
-        top: el ? el.getBoundingClientRect().top : null,
-        userMoved: false,
-        pending: false,
-      };
-      if (el) {
-        viewportAnchorRef.current = {
-          floor: last.number,
-          top: el.getBoundingClientRect().top,
-        };
-      }
+      // 已在拉（进帖补整串/手动查新楼/等目标楼）不重复派，
+      // 等那一趟落地跟随；没在拉才派补整串。
+      if (!refreshing && !waitingForTarget) fetchPosts.mutate();
     }
   };
   const onJumpBottom = useCallback(() => jumpBottomRef.current(), []);
