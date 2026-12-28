@@ -1,0 +1,15 @@
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+.tsbuildinfo*
+audits/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+
+# 独立运行
+.env
+data/
+standalone/dist/

@@ -1,0 +1,153 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1798303610063,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798303610063,
+      "tag": "0002_tea_room_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798311226062,
+      "tag": "0003_consensus_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798314817049,
+      "tag": "0004_supersede_old_pending_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798316692333,
+      "tag": "0005_backfill_posted_draft_floors",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798326832693,
+      "tag": "0006_restore_expired_consensus",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798356359714,
+      "tag": "0007_add_post_floor_score",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798356848815,
+      "tag": "0008_annotation_into_chat_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798358376910,
+      "tag": "0009_favorites_by_floor",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798359002039,
+      "tag": "0010_add_new_post_draft_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798371989074,
+      "tag": "0011_multi_source_newspapers",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798373155725,
+      "tag": "0012_translation_and_mit_source_default_off",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798373651031,
+      "tag": "0013_hacker_news_default_off",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798374149153,
+      "tag": "0014_add_25ch_zh_source",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798374149153,
+      "tag": "0015_translation_cache_per_language",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798378465918,
+      "tag": "0016_prune_retired_disabled_sources",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1798379022703,
+      "tag": "0017_remove_heng_from_local_records",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1798421441258,
+      "tag": "0018_author_value_muse",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798443677151,
+      "tag": "0019_musebbs_source_display_name",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798451912102,
+      "tag": "0020_discussion_turn_bubbles",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798452897795,
+      "tag": "0021_chat_timing_events",
+      "breakpoints": true
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+/* 茶水间夜色：星夜蓝底、雪白字、星星金点缀。白天模式是同一间茶水间
+   拉开窗帘的样子——纸白底、墨蓝字，金色不变。 */
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --font-serif: "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+  --font-sans: "PingFang SC", system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #f6f3ec;
+  --surface: #fffdf8;
+  --surface-2: #efe9dc;
+  --text: #1c2333;
+  --dim: #6d7285;
+  --border: #e2dccb;
+  --accent: #a97e2f;
+  --on-accent: #fffdf8;
+  --gold: #a97e2f;
+  --brick: #c8553d;
+  --radius: 14px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101623;
+    --surface: #161e30;
+    --surface-2: #1a2233;
+    --text: #f4f1ea;
+    --dim: #8b93a7;
+    --border: #2a3348;
+    --accent: #e8c476;
+    --on-accent: #101623;
+    --gold: #e8c476;
+    --brick: #e07856;
+  }
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+
+  /* 输入框聚焦只亮一根细金线，不用默认的粗高亮圈。 */
+  textarea, input:not([type="checkbox"], [type="radio"]), select {
+    caret-color: var(--gold);
+    transition: border-color 180ms ease;
+  }
+  textarea:focus, input:not([type="checkbox"], [type="radio"]):focus, select:focus {
+    outline: none;
+    box-shadow: none;
+    border-color: color-mix(in srgb, var(--gold) 55%, transparent);
+  }
+
+  /* 讨论输入框的占位单行省略：改稿模式占位长，不折行撑高浮坞。 */
+  #discussion-input::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* 讨论浮坞开合：展开时面板从右下角头像钮的位置长出来，收起时
+   头像钮轻轻落回原位。只动 transform/opacity，不推帖子。 */
+@keyframes dock-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes fab-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.85); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes dock-in { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes fab-in { from { opacity: 0; } to { opacity: 1; } }
+}
+
+/* 巡帖提示小条：巡帖中淡入常驻，巡完/节流提示一次——淡入、停
+   一会儿、自己淡出（时长与 App 里清提示的定时器一致）。 */
+@keyframes patrol-pill-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes patrol-notice {
+  0% { opacity: 0; transform: translateY(-4px); }
+  5% { opacity: 1; transform: none; }
+  92% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  @keyframes patrol-pill-in { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes patrol-notice {
+    0% { opacity: 0; }
+    5% { opacity: 1; }
+    92% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+}

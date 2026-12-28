@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- 外壳换文档的中间帧认 theme-color 涂底（2026-12-28 白闪
+         定性：回复 paint 后约 1.0–1.2 秒整份文档被有序重新导航，
+         空闲快照 flush 不在窗口内、空间侧动作逐个排除，触发在
+         派发任务收尾/外壳，空间拦不住导航本身）。底色与 --bg
+         同色，中间帧不再露白；首帧快照画全照旧。 -->
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f3ec" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101623" />
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
+         lives outside the space's routes and fails auth. -->
+    <link rel="icon" href="data:," />
+    <title>Muse 茶水间</title>
+    <!-- 首帧一帧到位：脚本与首份信息流落地前只露与主题同色的底，
+         不闪白、也不先画骨架再分波重画（App 里 firstFramePending）。 -->
+    <style>
+      html, body { background: #f6f3ec; }
+      @media (prefers-color-scheme: dark) { html, body { background: #101623; } }
+    </style>
+    <script src="./src/main.tsx" type="module"></script>
+  </head>
+  <body>
+    <div
+      data-generated-space-root=""
+      style="background: #f6f3ec"
+    ></div>
+    <script>
+      // 深色下根节点底色跟 --bg 走，脚本与首帧落地前不露白。
+      if (window.matchMedia("(prefers-color-scheme: dark)").matches)
+        document.querySelector("[data-generated-space-root]").style.background =
+          "#101623";
+    </script>
+  </body>
+</html>

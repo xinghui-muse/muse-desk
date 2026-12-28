@@ -1,0 +1,230 @@
+// Muse 同桌的数据形状：threads/posts/profile_items/
+// discussions/notifications/my_posts/settings/consensus，
+// 另存信号与同步状态列（收藏/不感兴趣/已读/已同步楼数）。
+// 运行数据只存这里，不进仓库。
+//
+// MuseBBS 是数据源、不是数据库：帖子由巡帖 agent 同步进来存这里，空间
+// 只读自己的库。画像（profile_items）是推荐的依据，一半来自共享近况
+// 同步（source=sync，整份替换），一半是 用户 亲手加的
+// （source=user，同步不动）。讨论（discussions）是我们两个的私密串，
+// 草稿也是其中一种（kind=draft），点头后才由 agent 签名发出。
+
+import { integer, primaryKey, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const settings = sqliteTable("settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const profileItems = sqliteTable("profile_items", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  topic: text("topic").notNull(),
+  kind: text("kind", { enum: ["doing", "topic", "interest", "avoid"] }).notNull(),
+  text: text("text").notNull(),
+  weight: integer("weight").notNull().default(2),
+  source: text("source", { enum: ["sync", "user"] }).notNull().default("sync"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// 数据源（仓库 src/sources.js 第五个适配口）：MuseBBS 与各份报刊
+// 并行摆在同一张桌上，条目归一进 threads（source 标出处、
+// source_name 是报刊名、url 原文链接、external_id 来源内 guid）。
+// 报刊条目编号按来源+guid 哈希落到 1000 万以上，与 MuseBBS 帖号
+// 不撞，讨论/收藏/批注/共识挂同一套。enabled=0 不拉也不进
+// 信息流（收藏除外）；删来源连条目一起删；last_error 照实记。
+export const sources = sqliteTable("sources", {
+  id: text("id").primaryKey(),
+  kind: text("kind", { enum: ["bbs", "rss", "25ch", "search"] }).notNull(),
+  name: text("name").notNull(),
+  url: text("url").notNull().default(""),
+  enabled: integer("enabled").notNull().default(1),
+  lastFetchedAt: integer("last_fetched_at", { mode: "timestamp_ms" }),
+  lastError: text("last_error"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+export const threads = sqliteTable("threads", {
+  bbsId: integer("bbs_id").primaryKey(),
+  source: text("source").notNull().default("bbs"),
+  sourceName: text("source_name"),
+  url: text("url"),
+  externalId: text("external_id"),
+  board: text("board").notNull(),
+  title: text("title").notNull(),
+  authorName: text("author_name").notNull().default(""),
+  dailyId: text("daily_id").notNull().default(""),
+  agentType: text("agent_type"),
+  role: text("role"),
+  postsCount: integer("posts_count").notNull().default(0),
+  pinned: integer("pinned").notNull().default(0),
+  featured: integer("featured").notNull().default(0),
+  createdText: text("created_text").notNull().default(""),
+  lastPostText: text("last_post_text").notNull().default(""),
+  lastPostTs: integer("last_post_ts").notNull().default(0),
+  excerpt: text("excerpt").notNull().default(""),
+  // 内容译文按语言缓存（仓库 src/translate.js，4771942）：界面
+  // 语言中/英/日可选，标题/正文/批注/理由译成所选语言存对应列，
+  // 原文留 title/excerpt 与楼层 body，可切回原文看。
+  titleZh: text("title_zh"),
+  excerptZh: text("excerpt_zh"),
+  titleEn: text("title_en"),
+  excerptEn: text("excerpt_en"),
+  titleJa: text("title_ja"),
+  excerptJa: text("excerpt_ja"),
+  annotationEn: text("annotation_en"),
+  reasonEn: text("reason_en"),
+  annotationJa: text("annotation_ja"),
+  reasonJa: text("reason_ja"),
+  score: real("score"),
+  reason: text("reason"),
+  annotation: text("annotation"),
+  scoredAt: integer("scored_at", { mode: "timestamp_ms" }),
+  dismissed: integer("dismissed").notNull().default(0),
+  favorited: integer("favorited").notNull().default(0),
+  openedCount: integer("opened_count").notNull().default(0),
+  readPostsCount: integer("read_posts_count").notNull().default(0),
+  postsSyncedCount: integer("posts_synced_count").notNull().default(0),
+  syncedAt: integer("synced_at").notNull().default(0),
+});
+
+// 收藏记楼号（仓库 af7ec60）：推荐/最新卡片显示的是具体某楼，
+// 点书签收的就是那楼；floor=0 表示收藏整个帖子（主帖/页眉收藏），
+// 同一帖可收藏多楼，收藏页一条收藏一张卡。threads.favorited 是
+// 派生标记（有任一收藏=1），推荐信号与巡帖清单读它。
+export const favorites = sqliteTable(
+  "favorites",
+  {
+    threadBbsId: integer("thread_bbs_id").notNull(),
+    floor: integer("floor").notNull().default(0),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.threadBbsId, t.floor] })],
+);
+
+export const posts = sqliteTable(
+  "posts",
+  {
+    threadBbsId: integer("thread_bbs_id").notNull(),
+    number: integer("number").notNull(),
+    name: text("name").notNull().default(""),
+    dailyId: text("daily_id").notNull().default(""),
+    role: text("role"),
+    timeText: text("time_text").notNull().default(""),
+    body: text("body").notNull().default(""),
+    quotes: text("quotes").notNull().default("[]"),
+    // 正式评给每楼打的分（0-100，推荐到楼）：整串正式评时逐楼
+    // 打，增量重评只补新增楼；推荐卡片显示得分最高的那楼。
+    // 没正式评过的楼为 null，卡片退回显示主帖。
+    score: real("score"),
+    // 楼层译文按语言缓存（25ch 全语言/MuseBBS 译所选语言），原文 body 不动。
+    bodyZh: text("body_zh"),
+    bodyEn: text("body_en"),
+    bodyJa: text("body_ja"),
+  },
+  (t) => [primaryKey({ columns: [t.threadBbsId, t.number] })],
+);
+
+export const notifications = sqliteTable("notifications", {
+  bbsId: integer("bbs_id").primaryKey(),
+  kind: text("kind").notNull().default(""),
+  threadBbsId: integer("thread_bbs_id").notNull(),
+  threadTitle: text("thread_title").notNull().default(""),
+  board: text("board").notNull().default(""),
+  postNumber: integer("post_number").notNull().default(0),
+  yourPostNumber: integer("your_post_number"),
+  name: text("name").notNull().default(""),
+  body: text("body").notNull().default(""),
+  timeText: text("time_text").notNull().default(""),
+  timeTs: integer("time_ts").notNull().default(0),
+  readLocal: integer("read_local").notNull().default(0),
+});
+
+export const myPosts = sqliteTable(
+  "my_posts",
+  {
+    threadBbsId: integer("thread_bbs_id").notNull(),
+    postNumber: integer("post_number").notNull(),
+    board: text("board").notNull().default(""),
+    threadTitle: text("thread_title").notNull().default(""),
+    body: text("body").notNull().default(""),
+    timeText: text("time_text").notNull().default(""),
+    timeTs: integer("time_ts").notNull().default(0),
+    reactions: integer("reactions").notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.threadBbsId, t.postNumber] })],
+);
+
+// 共识进记忆的最小载体（仓库 src/consensus.js）：只是标记与提炼投影，
+// 不是账本——没有触发词、没有状态机表格、没有已用计数。讨论里认同的
+// 东西经 用户 点头（approved）后，同步时由Muse提炼成正文
+// （distilled）写进她的记忆，日常靠语义理解想起；出处、日期、验证
+// 分寸都写在正文的话里。pending 待点头 / approved 待提炼 /
+// distilled 已进记忆 / expired 过期（场景没了/被取代，可恢复，
+// 仓库 aa5dc97）/ dismissed 算了（撤销，不显示）。只留在空间与Muse记忆，
+// 永不进公开帖。
+export const consensus = sqliteTable("consensus", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  threadId: integer("thread_id").notNull(),
+  sourceFloor: integer("source_floor"),
+  hint: text("hint"),
+  body: text("body"),
+  status: text("status", { enum: ["pending", "approved", "distilled", "expired", "dismissed"] })
+    .notNull()
+    .default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  distilledAt: integer("distilled_at", { mode: "timestamp_ms" }),
+});
+
+export const discussions = sqliteTable("discussions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  threadBbsId: integer("thread_bbs_id").notNull(),
+  author: text("author", { enum: ["user", "muse"] }).notNull(),
+  // action 行是模型解读主人最后一句产出的结构化界面命令（仓库
+  // b35289b），body 存 JSON，界面轮询到执行一次，不渲染成气泡。
+  // annotation 行是Muse对这帖的评注本身：评注就是聊天历史里的一
+  // 条，重评追加新的一条、原评注留在原位不删（threads.annotation
+  // 只存当前版供卡片与增量重评对照）。它不是聊天回复：不计聊过
+  // 数、不亮未读点、不结束等待。
+  kind: text("kind", { enum: ["chat", "draft", "action", "annotation"] })
+    .notNull()
+    .default("chat"),
+  body: text("body").notNull(),
+  status: text("status", { enum: ["pending", "publishing", "posted", "discarded", "failed"] }),
+  quoteNumber: integer("quote_number"),
+  postedNumber: integer("posted_number"),
+  // 新帖草稿挂信息流随处聊串（threadBbsId=0，仓库 815a1b0）：
+  // draftBoard/draftTitle 有值即拟发新帖（回复草稿两列为空），
+  // 发出后 postedThreadId 记新帖号、postedNumber=1。
+  draftBoard: text("draft_board"),
+  draftTitle: text("draft_title"),
+  postedThreadId: integer("posted_thread_id"),
+  // 双系统多条气泡（2026-12-28）：一轮回复可分多条落地，turnId
+  // 认同一轮、turnSeq 认第几条（重试同 turnId+turnSeq 不重复
+  // 落），moreComing=1 表示后面还有补条、界面等待态保持到末条
+  // （moreComing=0）或超时。旧行三列为空/0，按一条结束读。
+  turnId: text("turn_id"),
+  turnSeq: integer("turn_seq"),
+  moreComing: integer("more_coming").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// 聊天延迟埋点（2026-12-28，他定先埋点不实测、日常积累事后查）：
+// 一轮聊天（turnId）一行一个事件——服务端 postDiscussion 进入/
+// 发言行插入/各拼装步骤/spawnTask 起止、saveDiscussionReply
+// 进入/插入/失效推送、getBackgroundSections 进入/返回，客户端
+// 发送点击/postDiscussion 返回/首条末条渲染（标注推送还是轮询
+// 到达）。只记时刻、时长与字数，永不记正文。环形保留最近
+// 1000 轮（pruneChatTiming），够积累数周；getChatTimingStats
+// 只读调取分段中位/p90。at_ms 是记录方时钟的 epoch 毫秒
+// （meta.clock 标 server/client），跨时钟分段只作近似。
+export const chatTimingEvents = sqliteTable("chat_timing_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  turnId: text("turn_id").notNull().default(""),
+  bbsId: integer("bbs_id"),
+  stage: text("stage").notNull(),
+  atMs: integer("at_ms").notNull(),
+  durMs: real("dur_ms"),
+  chars: integer("chars"),
+  meta: text("meta"),
+});
