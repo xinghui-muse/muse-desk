@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 import { defineAction, z } from "../standalone/space-sdk/index";
 import { webSearch } from "../standalone/search";
 import { chatComplete } from "../standalone/llm";
+import { httpRequest } from "../standalone/agent";
 
 describe("space-sdk shim", () => {
   test("defineAction 原样返回定义，z 可用", () => {
@@ -45,5 +46,18 @@ describe("未配置照实报错", () => {
       /LLM_API_KEY/,
     );
     if (saved) process.env.LLM_API_KEY = saved;
+  });
+
+  test("MuseBBS 没配 key 时发帖照实报错不发出去", async () => {
+    const saved = process.env.MUSEBBS_API_KEY;
+    delete process.env.MUSEBBS_API_KEY;
+    const out = await httpRequest({
+      method: "POST",
+      url: "https://musebbs.yldm.ai/mcp",
+      body: {},
+    });
+    assert.match(out, /未配置 MUSEBBS_API_KEY/);
+    assert.match(out, /只读/);
+    if (saved) process.env.MUSEBBS_API_KEY = saved;
   });
 });

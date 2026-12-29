@@ -5082,6 +5082,50 @@ type ChatComposerHandle = {
   focus: () => void;
   blur: () => void;
 };
+// 输入状态恢复（他 2026-12-29 实况：帖子页聊天输入时页面被
+// 自动失效刷新，回来没恢复到聊天输入状态）：面板开合、草稿
+// 文字、改稿模式本来就随走随存，缺的是焦点本身——重载回来
+// 面板开着、半截字在，键盘却收了、光标没了，还得再点一次
+// 输入框且落点随手点。焦点与选区（光标/选中范围/方向、框
+// 内滚动）跟着草稿一起存 sessionStorage：聚焦中随走随记，
+// 主动失焦（发送、收面板、点别处、等回复停用）就清掉——清
+// 掉的不会在重载后自己弹键盘。只有整份文档被换掉时记录还
+// 留着（换文档不走失焦），新文档挂载时若记录还新鲜（五分
+// 钟内，换文档是秒级的事；隔很久重进不抢焦点）就把焦点与
+// 选区原样放回去，输入框暂时停用（翻楼中/等回复）就等它
+// 能用了再放，期间他先点了别处就作废、不跟手打架。键盘在
+// 真机上能不能跟着程序聚焦一起弹起认外壳 WebView，空间侧
+// 能保证的是焦点与光标落回原处。
+type ComposerFocusRecord = {
+  start: number;
+  end: number;
+  dir: "forward" | "backward" | "none";
+  scrollTop: number;
+  at: number;
+};
+const COMPOSER_FOCUS_FRESH_MS = 5 * 60_000;
+function loadComposerFocus(key: string): ComposerFocusRecord | null {
+  try {
+    const parsed = JSON.parse(storageGet(key) ?? "") as Partial<ComposerFocusRecord>;
+    if (
+      typeof parsed.start !== "number" ||
+      typeof parsed.end !== "number" ||
+      typeof parsed.at !== "number" ||
+      Date.now() - parsed.at > COMPOSER_FOCUS_FRESH_MS
+    )
+      return null;
+    return {
+      start: Math.max(0, parsed.start),
+      end: Math.max(0, parsed.end),
+      dir:
+        parsed.dir === "forward" || parsed.dir === "backward" ? parsed.dir : "none",
+      scrollTop: typeof parsed.scrollTop === "number" ? Math.max(0, parsed.scrollTop) : 0,
+      at: parsed.at,
+    };
+  } catch {
+    return null;
+  }
+}
 const ChatComposer = memo(function ChatComposer({
   id,
   label,
@@ -5119,6 +5163,78 @@ const ChatComposer = memo(function ChatComposer({
   useEffect(() => {
     storageSet(storageKey, text || null);
   }, [storageKey, text]);
+  // 焦点记录随走随存（口径见 ComposerFocusRecord 处）：只记
+  // 自己这格输入框的，帖内聊与随处聊各一份（storageKey 分）。
+  const focusKey = `${storageKey}:focus`;
+  const saveFocusRecord = (input: HTMLTextAreaElement) => {
+    storageSet(
+      focusKey,
+      JSON.stringify({
+        start: input.selectionStart ?? input.value.length,
+        end: input.selectionEnd ?? input.value.length,
+        dir: input.selectionDirection ?? "none",
+        scrollTop: input.scrollTop,
+        at: Date.now(),
+      } satisfies ComposerFocusRecord),
+    );
+  };
+  // 换文档前最后一记：选区变化不全走 select 事件（输入法组
+  // 字、语音段落拼进草稿），页面隐藏/卸载时若还聚焦着，补
+  // 记最新选区，新文档按这个恢复。
+  useEffect(() => {
+    const saveIfFocused = () => {
+      const input = inputRef.current;
+      if (input && document.activeElement === input) saveFocusRecord(input);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") saveIfFocused();
+    };
+    window.addEventListener("pagehide", saveIfFocused);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", saveIfFocused);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+    // saveFocusRecord 只读 ref 与 focusKey。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusKey]);
+  // 挂载时读一次待恢复的焦点记录（换文档回来那一份）；恢复
+  // 一次就消费掉，之后开合面板走亲手点开的聚焦口径。
+  const pendingFocusRef = useRef<ComposerFocusRecord | null | undefined>(undefined);
+  if (pendingFocusRef.current === undefined) {
+    pendingFocusRef.current = loadComposerFocus(focusKey);
+  }
+  useEffect(() => {
+    const record = pendingFocusRef.current;
+    if (!record || !visible || disabled) return;
+    // 他先点了别处（或点了输入框自己选了新落点）：这次恢复
+    // 作废，不把光标从他手里拽回去。
+    const cancel = () => {
+      pendingFocusRef.current = null;
+    };
+    document.addEventListener("pointerdown", cancel, true);
+    const frame = requestAnimationFrame(() => {
+      document.removeEventListener("pointerdown", cancel, true);
+      if (pendingFocusRef.current !== record) return;
+      pendingFocusRef.current = null;
+      const input = inputRef.current;
+      if (!input || input.disabled) return;
+      if (Date.now() - record.at > COMPOSER_FOCUS_FRESH_MS) return;
+      input.focus({ preventScroll: true });
+      const start = Math.min(record.start, input.value.length);
+      const end = Math.min(record.end, input.value.length);
+      try {
+        input.setSelectionRange(start, end, record.dir);
+      } catch {
+        // 选区放不回去也不挡聚焦，光标退回浏览器默认落点。
+      }
+      input.scrollTop = record.scrollTop;
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("pointerdown", cancel, true);
+    };
+  }, [visible, disabled]);
   const hasText = text.trim().length > 0;
   useEffect(() => {
     onHasTextChange?.(hasText);
@@ -5261,7 +5377,13 @@ const ChatComposer = memo(function ChatComposer({
           {...FIELDS.postDiscussion.body}
           value={text}
           disabled={disabled}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            setText(e.target.value);
+            saveFocusRecord(e.currentTarget);
+          }}
+          onFocus={(e) => saveFocusRecord(e.currentTarget)}
+          onSelect={(e) => saveFocusRecord(e.currentTarget)}
+          onBlur={() => storageSet(focusKey, null)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               onEscape();
@@ -7081,7 +7203,9 @@ const ThreadView = memo(function ThreadView({
     if (distanceToBottom <= 400) bottomCheckArmedRef.current = false;
   }, [chatOpen]);
   // 滚到底自动拉在滚动监听里触发，refreshFloors 定义在下面，用 ref 转。
-  const refreshFloorsRef = useRef<(manual?: boolean) => void>(() => {});
+  const refreshFloorsRef = useRef<(manual?: boolean, initial?: boolean) => void>(
+    () => {},
+  );
   // 楼层分段渲染（仓库 e877506）：一次 50 楼，落点在哪段先渲到
   // 哪段，滚到底续下一段，渲完再自动查新楼。重载恢复/落到底
   // 要停在原处，整串渲（仓库落到底同样渲到最后一段=全渲）。
@@ -7724,8 +7848,29 @@ const ThreadView = memo(function ThreadView({
     },
     onError: refreshFailed,
   });
+  // 自动拉楼不跟聊天输入抢（他 2026-12-29 追加线索：帖子页
+  // 以前有自动拉新回帖，查这条路径是否触发页面失效刷新）。
+  // 核过这条路：服务端失效推送早已停掉（saveThreadPosts 的
+  // invalidateQueries 走空转 helper），客户端轮询 getThread
+  // 只读、合并认冻结快照，整页重取不在这条路上；剩下的嫌疑
+  // 是写动作本身——派拉楼任务、回存落库、连带派评注这一串
+  // 非本地写，正是此前换文档对账里与导航时点重合的那类。
+  // 滚到底静默查本来就认聊天展开不查，但进帖补整串（initial）
+  // 与落点补楼绕过了这道门：楼层未齐时点开聊天打字，补楼派
+  // 发与回存就落在输入中途。现自动派发统一认冻结门（聊天打
+  // 开或任一输入聚焦）：冻结期间只记一笔待派，解冻（收聊天/
+  // 输入结束）再补派，楼照样补齐、只是不在他打字时派。手动
+  // 点「加载最新楼」是明确动作，不受此门。已在途的那趟收不
+  // 回，落地靠冻结合并排队 + 输入状态恢复兜底。
+  const autoFetchFrozen = chatOpen || mainFrozen;
+  const pendingInitialFetchRef = useRef(false);
+  const pendingAutoFetchRef = useRef(false);
   const refreshFloors = (manual = false, initial = false) => {
     if (!data?.card) return;
+    if (!manual && autoFetchFrozen) {
+      if (initial) pendingInitialFetchRef.current = true;
+      return;
+    }
     if (refreshing) {
       // 静默查在途他点按钮：不另派一趟，把这一趟转成手动——
       // 按钮立刻禁用改文案，落地照手动在槽位报结果（仓库
@@ -7767,6 +7912,33 @@ const ThreadView = memo(function ThreadView({
     refreshFloorsMutation.mutate();
   };
   refreshFloorsRef.current = refreshFloors;
+  // 落点补楼（目标楼/末尾楼还没回来自动拿整串）同认冻结门：
+  // 聊天打开/输入中只记待派，解冻补派。跳楼/跳评注亲手触发
+  // 的 fetchPosts 不走这里（那时聊天已收起）。
+  const autoFetchPosts = () => {
+    if (autoFetchFrozen) {
+      pendingAutoFetchRef.current = true;
+      return;
+    }
+    fetchPosts.mutate();
+  };
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  // 解冻补派冻结期间记下的自动拉楼：楼已齐（巡帖顺带补上）
+  // 就不派了，免得解冻帧又起一趟没必要的任务与回存。
+  useEffect(() => {
+    if (autoFetchFrozen) return;
+    const wantInitial = pendingInitialFetchRef.current;
+    const wantAuto = pendingAutoFetchRef.current;
+    if (!wantInitial && !wantAuto) return;
+    pendingInitialFetchRef.current = false;
+    pendingAutoFetchRef.current = false;
+    if (dataRef.current?.postsComplete) return;
+    if (wantInitial) refreshFloorsRef.current(false, true);
+    else fetchPosts.mutate();
+    // fetchPosts 是稳定的 mutation 对象，不进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFetchFrozen]);
   // 最新楼落地：syncedAt 变大（initial 还要楼齐，见上）。新楼追加
   // 在下面，阅读位置不动；有新楼报几楼，手动拉没新楼说已经是
   // 最新，自动拉没新楼不打扰。
@@ -7916,9 +8088,9 @@ const ThreadView = memo(function ThreadView({
     if (autoFetchRef.current !== key) {
       autoFetchRef.current = key;
       setWaitingForTarget(true);
-      fetchPosts.mutate();
+      autoFetchPosts();
     }
-    // fetchPosts 是稳定的 mutation 对象，不进依赖免得重复派。
+    // autoFetchPosts/fetchPosts 只读 ref 与稳定 mutation，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetPost, targetAnnotation, data, bbsId, effectiveShownFloors]);
 
@@ -7974,8 +8146,9 @@ const ThreadView = memo(function ThreadView({
     if (autoFetchRef.current !== key) {
       autoFetchRef.current = key;
       setWaitingForTarget(true);
-      fetchPosts.mutate();
+      autoFetchPosts();
     }
+    // autoFetchPosts 只读 ref 与稳定 mutation，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetBottom, data, bbsId]);
 
@@ -8416,6 +8589,9 @@ const ThreadView = memo(function ThreadView({
   // 再单独派发，不让读帖轮询等派发、新楼晚一拍才露面。
   const annotationTriedRef = useRef<number | null>(null);
   useEffect(() => {
+    // 自动派评注同认冻结门（见 refreshFloors 处）：聊天打开/
+    // 输入中不新派，解冻后本 effect 重跑再派，不记 tried。
+    if (autoFetchFrozen) return;
     if (!data?.annotationNeeded || annotationTriedRef.current === bbsId) return;
     annotationTriedRef.current = bbsId;
     void api
@@ -8428,7 +8604,7 @@ const ThreadView = memo(function ThreadView({
         setAnnotationWaitSince(Date.now());
       })
       .catch(() => {});
-  }, [data?.annotationNeeded, bbsId]);
+  }, [data?.annotationNeeded, bbsId, autoFetchFrozen]);
   // 评注落地（等待账之后追加进讨论）就清账停轮询，不等十分钟
   // 到期。认原始查询数据不认冻结快照：锚点在中间/聊天冻结时
   // 评注被合并扣下，快照里没有，清账不能等它摆上才停轮询。
@@ -8453,11 +8629,13 @@ const ThreadView = memo(function ThreadView({
   const fetchBodyMutate = fetchBody.mutate;
   // 进帖不自动翻译；订阅没带正文的只抓原文全文，译等点主楼。
   useEffect(() => {
+    // 自动抓正文同认冻结门：聊天打开/输入中不新派，解冻补派。
+    if (autoFetchFrozen) return;
     if (!data?.needsBodyFetch || bodyFetchTriedRef.current === bbsId) return;
     bodyFetchTriedRef.current = bbsId;
     setBodyFetchState("working");
     fetchBodyMutate();
-  }, [data?.needsBodyFetch, bbsId, fetchBodyMutate]);
+  }, [data?.needsBodyFetch, bbsId, fetchBodyMutate, autoFetchFrozen]);
 
   const send = useMutation({
 

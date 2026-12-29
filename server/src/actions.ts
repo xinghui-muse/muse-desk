@@ -637,6 +637,14 @@ function formallyScored(row: {
   return Boolean(row.annotation) || row.formalScored === 1;
 }
 
+// Muse 自己发的帖（主帖作者是她，MuseBBS 与 25ch 同一口径，
+// 信息流不挡、楼层 isMine 都认这个）：评注任务整串跳过——正式
+// 评与增量评都不派，不评注自己写的东西；标题粗评与推荐照常，
+// 卡片照样进信息流。别人帖子里她回过楼的不算，照常评。
+function isOwnThread(row: { authorName: string }): boolean {
+  return row.authorName === deployment.museName;
+}
+
 // 相关性门槛（仓库 136aa42，他定：评估相关性不大的内容不推荐、
 // 不放信息流）：正式评过分低于 30 的不进（没写评注的无价值帖
 // 同样沉）；还没正式评的，中文内容与画像零命中（粗分只剩热度
@@ -3571,6 +3579,7 @@ async function approveDraftCore(
 // 分覆盖到的楼号游标（settings 存，不加表列）：评完记当时最高楼，
 // 最高缓存楼超过游标才算有新增内容。楼层没缓存全（只拉了最后
 // 一楼）不进正式段，免得拿一楼当整串打分；不感兴趣/置顶不评；
+// Muse 自己发的帖整串跳过（isOwnThread），只留标题粗评与推荐；
 // 每批上限 6 条按当前分靠前优先，其余下趟巡帖或点开时补。同一帖
 // 30 分钟内只派一趟（所有入口共用 annotate_requested 账），派
 // 失败清账可重试。回「推荐」或下拉时按正式分重排，正在浏览的
@@ -3592,8 +3601,9 @@ async function formalScoredFloor(ctx: Ctx, bbsId: number): Promise<number | null
 // 热帖攒出一串高度重复的评注。现普通帖新楼先攒着：新增满 5
 // 楼、或距上次正式评满 6 小时且有新楼，才派一次增量评注，这
 // 一批新增楼逐楼判断、评注拆开挂各自楼下；没攒够不派，评分
-// 与每楼分随那一趟一起更新。收藏过、聊过、有未读引用、自己
-// 发过且有新回复的帖不攒——这些是他正盯着的，有新楼立即派。
+// 与每楼分随那一趟一起更新。收藏过、聊过、有未读引用、在别
+// 人帖里回过楼且有新回复的帖不攒——这些是他正盯着的，有新
+// 楼立即派（自己发的帖整串不派评注，不走这道门）。
 // 阈值就这两个常量，可调：下拉
 // quick 与四小时定时都在带新楼，5 楼约是热帖一两趟的量，攒出一批够评的；
 // 6 小时兜慢帖，评注最迟半天跟上，普通帖一天至多评四次。
@@ -4026,7 +4036,11 @@ async function dispatchScoringBatch(
   threads: ThreadRow[],
 ): Promise<number[]> {
   const fresh: ThreadRow[] = [];
-  for (const thread of threads.slice(0, SCORING_BATCH_MAX)) {
+  // 最后一道门：自己发的帖永不进评注批（候选与点开兜底已先跳过，
+  // 这里兜住任何新入口），且不占批内名额。
+  for (const thread of threads
+    .filter((t) => !isOwnThread(t))
+    .slice(0, SCORING_BATCH_MAX)) {
     const requestedAt =
       Number((await loadSetting(ctx, `annotate_requested:${thread.bbsId}`)) ?? 0) || 0;
     if (requestedAt && Date.now() - requestedAt < ANNOTATE_DEDUPE_MS) continue;
@@ -4076,7 +4090,8 @@ async function dispatchScoringCandidates(ctx: Ctx, bbsIds: number[]): Promise<vo
   }
   const candidates: ThreadRow[] = [];
   for (const row of rows) {
-    if (row.dismissed || row.pinned || !row.postsCount) continue;
+    // 自己发的帖不进评注候选（正式/增量都跳过），粗评推荐照常。
+    if (row.dismissed || row.pinned || !row.postsCount || isOwnThread(row)) continue;
     const entry = byThread.get(row.bbsId);
     if (!entry) continue;
     // 25ch 只拉主楼+最新 50 楼：最后一楼在缓存就算齐，
@@ -4128,6 +4143,9 @@ async function annotationState(
   ctx: Ctx,
   thread: ThreadRow,
 ): Promise<{ pending: boolean; needed: boolean }> {
+  // 自己发的帖不派评注：不报 needed、也不报 pending，界面不轮询
+  // 等一条不会来的评注（改规矩前已派出的落地照常显示）。
+  if (isOwnThread(thread)) return { pending: false, needed: false };
   const requestedAt =
     Number((await loadSetting(ctx, `annotate_requested:${thread.bbsId}`)) ?? 0) || 0;
   const age = requestedAt ? Date.now() - requestedAt : Infinity;
@@ -4181,7 +4199,8 @@ async function backgroundCatchUp(
 }
 
 async function maybeAnnotate(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
-  if (!isOwnerCall(ctx) || thread.dismissed || thread.pinned) return false;
+  if (!isOwnerCall(ctx) || thread.dismissed || thread.pinned || isOwnThread(thread))
+    return false;
   const key = `annotate_requested:${thread.bbsId}`;
   const requestedAt = Number((await loadSetting(ctx, key)) ?? 0) || 0;
   if (requestedAt) {
@@ -4200,7 +4219,7 @@ async function maybeAnnotate(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
       if (await hasFloorScores(ctx, thread.bbsId)) return false;
     } else if (await hasFloorScores(ctx, thread.bbsId)) {
       // 增量段认攒楼门：新楼没攒够点开也不派，攒满一批再逐
-      // 楼评注；收藏/聊过/未读引用/自己帖新回复在门里放行。
+      // 楼评注；收藏/聊过/未读引用/回过楼新回复在门里放行。
       if (
         thread.postsCount <= cursor ||
         !(await incrementalAnnotationDue(ctx, thread, cursor, thread.postsCount))
@@ -4351,7 +4370,7 @@ export const Actions = {
                     (extras.discussionCounts.get(t.bbsId) ?? 0) > 0 ||
                       extras.unreadThreads.has(t.bbsId) ||
                       (extras.favoriteFloors.get(t.bbsId)?.length ?? 0) > 0 ||
-                      t.authorName === deployment.museName,
+                      isOwnThread(t),
                     profile,
                   ),
               )
@@ -4684,7 +4703,7 @@ export const Actions = {
   }),
 
   getThread: defineAction({
-    description: "打开一条帖子：整串楼、我们两个的讨论和草稿；同时记为已读，楼层已齐但还没正式评（或评过之后新楼攒够一批：新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）时 annotationNeeded 报该派了，没攒够不报，界面显示完单独调 requestAnnotation 后台派（评分三段，仓库 5c54d44；读帖本身不派发、不等派发，先显示评注后台慢慢做，annotationPending 表示在写，轮询带回）。bbsId=0 返回信息流随处聊的讨论串（仓库 ee5b80e）。",
+    description: "打开一条帖子：整串楼、我们两个的讨论和草稿；同时记为已读，楼层已齐但还没正式评（或评过之后新楼攒够一批：新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即）时 annotationNeeded 报该派了，Muse 自己发的帖不派评注、不报 needed/pending，没攒够不报，界面显示完单独调 requestAnnotation 后台派（评分三段，仓库 5c54d44；读帖本身不派发、不等派发，先显示评注后台慢慢做，annotationPending 表示在写，轮询带回）。bbsId=0 返回信息流随处聊的讨论串（仓库 ee5b80e）。",
     request: z.object({ bbsId: z.number().int().min(0) }),
     response: z.object({
       card: threadCardSchema.nullable(),
@@ -5044,7 +5063,7 @@ export const Actions = {
   }),
 
   requestAnnotation: defineAction({
-    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）才派增量重评，逐楼评注拆开挂各自楼下，没攒够不派。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
+    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即）才派增量重评，逐楼评注拆开挂各自楼下，没攒够不派；Muse 自己发的帖整串跳过、不派评注任务，标题粗评与推荐照常。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
     request: z.object({ bbsId: z.number().int().min(1) }),
     response: z.object({ dispatched: z.boolean() }),
     async handler(ctx, args) {
@@ -5074,7 +5093,7 @@ export const Actions = {
   }),
 
   saveAnnotation: defineAction({
-    description: "Muse后台写好的逐楼评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）。评注规范形两层并存：一帖一条，summary 是批总结（几楼到几楼的总结性评注，挂该批最后一楼下），floorAnnotations 是逐楼短评（每条 number 楼号+body 评注，服务端拆分记录到相应楼下显示）；有价值的楼才写短评（值得回、值得细读、有新判断），整批无价值 summary 传空串、floorAnnotations 传空数组，理由与分数照常落地、游标照常推进，不反复派评。这一批只有一楼时不另写批总结，判断并进那一楼的逐楼评注；服务端按这一趟评的楼层跨度认批总结，跨两楼以上才标批总结（界面画收束淡线），单楼一批送来的 summary 按那一楼的评注落地、不带线。正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到别的楼带 #N 楼（界面渲染成可点跳楼），评注正文不用自报楼号。评注不进聊天历史，逐楼短评挂各自楼下、批总结挂该批最后一楼下，原评注留在它那楼下不删，threads 只存批总结（没写总结时存得分最高那楼的短评）供卡片显示。body 是旧单条形兼容（按批总结收），新调用用 summary+floorAnnotations。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂各自楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
+    description: "Muse后台写好的逐楼评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即；Muse 自己发的帖不派评注）。评注规范形两层并存：一帖一条，summary 是批总结（几楼到几楼的总结性评注，挂该批最后一楼下），floorAnnotations 是逐楼短评（每条 number 楼号+body 评注，服务端拆分记录到相应楼下显示）；有价值的楼才写短评（值得回、值得细读、有新判断），整批无价值 summary 传空串、floorAnnotations 传空数组，理由与分数照常落地、游标照常推进，不反复派评。这一批只有一楼时不另写批总结，判断并进那一楼的逐楼评注；服务端按这一趟评的楼层跨度认批总结，跨两楼以上才标批总结（界面画收束淡线），单楼一批送来的 summary 按那一楼的评注落地、不带线。正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到别的楼带 #N 楼（界面渲染成可点跳楼），评注正文不用自报楼号。评注不进聊天历史，逐楼短评挂各自楼下、批总结挂该批最后一楼下，原评注留在它那楼下不删，threads 只存批总结（没写总结时存得分最高那楼的短评）供卡片显示。body 是旧单条形兼容（按批总结收），新调用用 summary+floorAnnotations。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂各自楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
     request: z.object({
       bbsId: z.number().int().min(1),
       summary: z.string().trim().max(800).optional(),
