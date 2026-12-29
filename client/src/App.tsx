@@ -487,8 +487,11 @@ function scrollContainer(from: Element | null): Element {
 }
 
 // 等回复时页面可能被外壳重载，内存里的位置全清、人就被甩回首页。
-// 当前位置存 sessionStorage：重载后回到原帖原处，主动返回才回推荐流。
-// 只存这一会话，关掉空间不残留。
+// 当前位置存 localStorage（durableGet/durableSet）：重载后回到原
+// 帖原处，离开空间重进也停留在上次离开的页面（他 2026-12-29
+// 定：以前只存 sessionStorage，离开空间会话没了，重进就回信息
+// 流），主动返回才回推荐流。位置一族（view/种子/在帖标记/聊天
+// 开合/滚动锚点）都走 durable；内容快照与草稿仍只存会话。
 const VIEW_KEY = "muse-cha-shui-jian:view";
 const IN_THREAD_KEY = "muse-cha-shui-jian:in-thread";
 const THREAD_SEED_KEY = "muse-cha-shui-jian:thread-seed";
@@ -497,7 +500,7 @@ const THREAD_SEED_KEY = "muse-cha-shui-jian:thread-seed";
 // 先画上，getThread 回来只填楼层区——以前数据没回来时页眉只有
 // 「帖子」、收藏钮和头像钮都不在、标题也没有，数据一落地外壳
 // 跟着内容一起冒出来，看着就是整页重画而不只是帖子内容区。
-// 快照随位置一起存 sessionStorage，重载恢复同样首帧画全。
+// 快照随位置一起跨会话存（durable），重载/重进同样首帧画全。
 type ThreadSeed = {
   bbsId: number;
   title: string;
@@ -514,7 +517,7 @@ type ThreadSeed = {
 function loadThreadSeed(bbsId: number | null): ThreadSeed | null {
   if (bbsId === null) return null;
   try {
-    const parsed = JSON.parse(storageGet(THREAD_SEED_KEY) ?? "") as Partial<ThreadSeed>;
+    const parsed = JSON.parse(durableGet(THREAD_SEED_KEY) ?? "") as Partial<ThreadSeed>;
     return parsed.bbsId === bbsId && typeof parsed.title === "string"
       ? {
           bbsId,
@@ -550,6 +553,29 @@ function storageSet(key: string, value: string | null) {
   } catch {
     // 存不下就算了，不挡看帖。
   }
+}
+
+// 位置一族跨会话存：写 localStorage 并镜像一份 sessionStorage
+// （刷新恢复走的还是原来那条路，一点不动），读 local 优先、
+// session 兜底——刚发布重载那一帧 local 还空着，靠 session 里
+// 的旧位置恢复，恢复后随走随存就补进 local。离开空间重进时
+// session 已清，认 local 里上次离开的页面。
+function durableGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key) ?? storageGet(key);
+  } catch {
+    return storageGet(key);
+  }
+}
+
+function durableSet(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // 存不下就算了，session 镜像还在，刷新恢复不受影响。
+  }
+  storageSet(key, value);
 }
 
 // 重载首帧快照（他 2026-12-28 实况：聊天中整页被外壳重载，回来
@@ -1557,7 +1583,13 @@ function useCloseOnOutsideTap(
 // 追加。数据侧统一走 App 的 mainFrozen 门控（见 App 内注释）；
 // 这里管画面侧两件：主页面滚动锁住（面板外滑动/键盘顶起都不
 // 拽主页面），面板高度开时量定锁死（气泡追加只在历史区内滚，
-// 面板不再一格格长高盖住主页面）。关聊天/转屏才重新量。
+// 面板不再一格格长高盖住主页面）。关聊天/转屏才重新量——
+// 例外是他亲手造成的高度变化（2026-12-29 他实况：输入发送后
+// 高度不自动适应，关掉重开才正常）：打字让输入框长高/发送清
+// 空缩回，面板跟着同量增减、历史区不被挤扁也不留空撑；他发
+// 出去那一轮（等待行出现、自己的气泡落地）按应有高度重测只
+// 长不缩（封顶历史区上限），和关掉重开量到的一致。后台追加
+// （她的回复、补条）仍不撑面板，冻结原则不动。
 // 量高认时机（2026-12-28 他截图：面板只露最后一条气泡和输入
 // 框，历史区被压扁）：打开那一帧真数据可能还没回来（快照缺失
 // /未落盘、点卡片聊聊进帖数据在拉），历史区是空的，量到的矮
@@ -1581,21 +1613,116 @@ function useFreezeMainScroll(open: boolean) {
   }, [open]);
 }
 
+// 面板应有高度：非历史部分 + 历史区内容高（封顶上限）。面板
+// 锁得比内容高时（输入框刚缩回、历史区又已到上限，中间留一
+// 截空余），空余不算应有高度——不扣掉它，发送重测会把打字
+// 长高那一截误认成应有高度留下来，关掉重开才缩回去。
+function wantedPanelHeight(
+  panel: HTMLElement,
+  history: HTMLElement,
+): number | null {
+  const cap = parseFloat(getComputedStyle(history).maxHeight);
+  if (!Number.isFinite(cap)) return null;
+  const childrenHeight = Array.from(panel.children).reduce(
+    (sum, child) => sum + (child as HTMLElement).offsetHeight,
+    0,
+  );
+  const freeSpace = Math.max(0, panel.clientHeight - childrenHeight);
+  return (
+    panel.offsetHeight -
+    freeSpace -
+    history.clientHeight +
+    Math.min(history.scrollHeight, cap)
+  );
+}
+
 function useLockedPanelHeight(
   open: boolean,
   panelRef: RefObject<HTMLElement | null>,
   historyRef: RefObject<HTMLElement | null>,
   ready: boolean,
+  // 他亲手发送的计数（自己的气泡数与等待态合成，见调用处）：
+  // 只增不减的那一跳就是他刚发出一轮，面板重测长高。
+  ownActivityKey: number,
 ) {
   const [height, setHeight] = useState<number | null>(null);
+  const heightRef = useRef<number | null>(null);
+  heightRef.current = height;
+  const composerHeightRef = useRef<number | null>(null);
+  const prevOwnActivityRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (!open) {
+      composerHeightRef.current = null;
+      prevOwnActivityRef.current = null;
       if (height !== null) setHeight(null);
       return;
     }
     if (height === null && ready && panelRef.current)
       setHeight(panelRef.current.offsetHeight);
   }, [open, height, ready, panelRef]);
+  // 他发出一轮就重测：等待行出现、自己的气泡落地各触发一次，
+  // 按历史区应有高度只长不缩（同 resize 补高口径）。还没锁高
+  // 时不测——自然高度本就含着新气泡，锁定时一并量进去。她的
+  // 回复落地让计数回落，不触发，面板不随后台追加长高。
+  useLayoutEffect(() => {
+    const prev = prevOwnActivityRef.current;
+    prevOwnActivityRef.current = ownActivityKey;
+    if (!open || prev === null || ownActivityKey <= prev) return;
+    const panel = panelRef.current;
+    const history = historyRef.current;
+    if (!panel || !history || heightRef.current === null) return;
+    const wanted = wantedPanelHeight(panel, history);
+    if (wanted === null) return;
+    // 发送同一帧输入框清空缩回，ResizeObserver 的同量缩减还
+    // 没落到面板上：目标高度先把这笔待落的增减反着算进去，
+    // 两笔都落完正好是应有高度，不先长过头再缩回来、也不缩
+    // 过头把等待行挤出历史区等气泡落地才补。
+    const composer = panel.querySelector<HTMLElement>("[data-chat-composer]");
+    const pendingDelta =
+      composer && composerHeightRef.current !== null
+        ? composer.offsetHeight - composerHeightRef.current
+        : 0;
+    const target = wanted - pendingDelta;
+    setHeight((prevHeight) =>
+      prevHeight !== null && target > prevHeight + 1
+        ? Math.round(target)
+        : prevHeight,
+    );
+  }, [open, ownActivityKey, panelRef, historyRef]);
+  // 输入区高度变化（打字长高、发送清空缩回、失败把话放回）：
+  // 面板跟着同量增减，历史区大小不变。没锁高时只记基线，自
+  // 然高度自己会适应；锁高后不跟，输入长高就把历史区挤扁、
+  // 清空后又留一截空撑，只能关掉重开才正常（他 2026-12-29
+  // 实况）。面板高度变化不动输入区，不会自激循环。
+  useEffect(() => {
+    if (!open) return;
+    const composer = panelRef.current?.querySelector<HTMLElement>(
+      "[data-chat-composer]",
+    );
+    if (!composer) return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      // 基线认 border-box，与重测时读的 offsetHeight 同口径。
+      const next =
+        entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+      const prev = composerHeightRef.current;
+      composerHeightRef.current = next;
+      if (prev === null || heightRef.current === null) return;
+      const delta = next - prev;
+      if (Math.abs(delta) < 0.5) return;
+      setHeight((prevHeight) =>
+        prevHeight === null
+          ? prevHeight
+          : Math.max(0, Math.round(prevHeight + delta)),
+      );
+    });
+    observer.observe(composer);
+    return () => {
+      observer.disconnect();
+      composerHeightRef.current = null;
+    };
+  }, [open, panelRef]);
   useEffect(() => {
     if (!open) return;
     const onRotate = () => setHeight(null);
@@ -1603,12 +1730,8 @@ function useLockedPanelHeight(
       const panel = panelRef.current;
       const history = historyRef.current;
       if (!panel || !history) return;
-      const cap = parseFloat(getComputedStyle(history).maxHeight);
-      if (!Number.isFinite(cap)) return;
-      const wanted =
-        panel.offsetHeight -
-        history.clientHeight +
-        Math.min(history.scrollHeight, cap);
+      const wanted = wantedPanelHeight(panel, history);
+      if (wanted === null) return;
       setHeight((prev) =>
         prev !== null && wanted > prev + 1 ? Math.round(wanted) : prev,
       );
@@ -1662,7 +1785,7 @@ function loadSavedView(): {
   openChat: boolean;
 } {
   try {
-    const parsed = JSON.parse(storageGet(VIEW_KEY) ?? "") as {
+    const parsed = JSON.parse(durableGet(VIEW_KEY) ?? "") as {
       tab?: unknown;
       sourceFilter?: unknown;
       openThread?: unknown;
@@ -1723,8 +1846,7 @@ function loadSavedView(): {
 // 信息流锚点随走随存（同 view/thread-scroll 口径）：锚点以前只
 // 在内存里，外壳重载（下拉、webview 被回收后回来）页签与来源
 // 筛选都恢复了、滚动位置却归零回列表顶，整页像被刷新了一遍
-// （2026-12-28 探针实测：深处 reload 回到首帧）。每页签一份存
-// sessionStorage，首帧数据落地由既有锚点对齐 layout effect 在
+// （2026-12-28 探针实测：深处 reload 回到首帧）。每页签一份跨会话存（durable），首帧/重进数据落地由既有锚点对齐 layout effect 在
 // 画之前对回原卡原偏移；锚卡已不在列表里退回记下的滚动量。
 const FEED_ANCHOR_KEY = "muse-cha-shui-jian:feed-anchors";
 type FeedAnchor = {
@@ -1733,7 +1855,7 @@ type FeedAnchor = {
 };
 function loadFeedAnchors(): Partial<Record<Tab, FeedAnchor>> {
   try {
-    const parsed = JSON.parse(storageGet(FEED_ANCHOR_KEY) ?? "") as Record<
+    const parsed = JSON.parse(durableGet(FEED_ANCHOR_KEY) ?? "") as Record<
       string,
       unknown
     >;
@@ -1767,13 +1889,13 @@ function loadFeedAnchors(): Partial<Record<Tab, FeedAnchor>> {
   }
 }
 function saveFeedAnchors(anchors: Partial<Record<Tab, FeedAnchor>>) {
-  storageSet(FEED_ANCHOR_KEY, JSON.stringify(anchors));
+  durableSet(FEED_ANCHOR_KEY, JSON.stringify(anchors));
 }
 
 // 加载更多（他 2026-12-28：超过 20 没显示，有更多的话底部放
 // 加载更多，各页签都看看）：每页签+来源一份 limit，缺省一页
 // 20，底部按钮点一次加一页（上限与服务端 FEED_LIMIT_MAX 同
-// 200），随走随存 sessionStorage——外壳重载回来还是他加载到
+// 200），随走随存跨会话（durable）——外壳重载/重进回来还是他加载到
 // 的那一页数，不缩回 20 把正看的卡挤没。切页签/切来源各认各
 // 的，不串。
 const FEED_PAGE_SIZE = 20;
@@ -1784,7 +1906,7 @@ function feedLimitKey(tab: Tab, source: string): string {
 }
 function loadFeedLimits(): Record<string, number> {
   try {
-    const parsed = JSON.parse(storageGet(FEED_LIMIT_KEY) ?? "") as Record<
+    const parsed = JSON.parse(durableGet(FEED_LIMIT_KEY) ?? "") as Record<
       string,
       unknown
     >;
@@ -1917,7 +2039,7 @@ export function App() {
           bootCount,
           tab: savedView.tab,
           inThread: savedView.openThread !== null,
-          feedChatOpen: storageGet("muse-cha-shui-jian:chat-open:feed") === "1",
+          feedChatOpen: durableGet("muse-cha-shui-jian:chat-open:feed") === "1",
           hadFeedSnapshot: storageGet(FEED_SNAPSHOT_KEY) !== null,
           hadChatSnapshot: storageGet(FEED_CHAT_SNAPSHOT_KEY) !== null,
           wasDiscarded: Boolean(
@@ -2276,7 +2398,7 @@ export function App() {
   // 把同一张卡对回原偏移。每个页签各记一份，切页签回到各自位置
   // （仓库 feedScroll 同规矩），没去过的页签从头看。在列表最顶
   // （scrollTop=0）不保位，刷新就看新排到最上面的。
-  // 初始锚点认 sessionStorage 里存下的（重载恢复，见
+  // 初始锚点认存下的（重载/重进恢复，见
   // loadFeedAnchors）；之后滚动随走随存，内存与存档同进退。
   const [initialFeedAnchors] = useState(loadFeedAnchors);
   const feedAnchorRef = useRef<Partial<Record<Tab, FeedAnchor>>>(initialFeedAnchors);
@@ -2335,7 +2457,7 @@ export function App() {
           ? { bbsId, title: notif.threadTitle, boardName: notif.boardName, postsCount: 0 }
           : null;
     setThreadSeed(seed);
-    storageSet(THREAD_SEED_KEY, seed ? JSON.stringify(seed) : null);
+    durableSet(THREAD_SEED_KEY, seed ? JSON.stringify(seed) : null);
   }, []);
 
   // 落点通则（仓库 8187a42）：列表卡片显示几楼，点进去就落几楼，
@@ -2372,7 +2494,7 @@ export function App() {
     setOpenChat(opts?.openChat === true);
     if (opts?.seed && opts.seed.bbsId === bbsId) {
       setThreadSeed(opts.seed);
-      storageSet(THREAD_SEED_KEY, JSON.stringify(opts.seed));
+      durableSet(THREAD_SEED_KEY, JSON.stringify(opts.seed));
     } else {
       applyThreadSeed(bbsId);
     }
@@ -2460,7 +2582,7 @@ export function App() {
   // 位置随走随存：页面被重载时按这个回到原处。数据源筛选也
   // 在这一份里，跟页签同进退。
   useEffect(() => {
-    storageSet(
+    durableSet(
       VIEW_KEY,
       JSON.stringify({
         tab,
@@ -2535,7 +2657,7 @@ export function App() {
     const next = { ...feedLimitsRef.current, [key]: current + FEED_PAGE_SIZE };
     feedLimitsRef.current = next;
     setFeedLimits(next);
-    storageSet(FEED_LIMIT_KEY, JSON.stringify(next));
+    durableSet(FEED_LIMIT_KEY, JSON.stringify(next));
     setLoadMorePending(true);
     allowFeedApply();
     invalidateFeed();
@@ -3249,7 +3371,7 @@ export function App() {
       setOpenChat(false);
       if (action.seed && action.seed.bbsId === action.threadId) {
         setThreadSeed(action.seed);
-        storageSet(THREAD_SEED_KEY, JSON.stringify(action.seed));
+        durableSet(THREAD_SEED_KEY, JSON.stringify(action.seed));
       } else {
         applyThreadSeed(action.threadId);
       }
@@ -3260,7 +3382,7 @@ export function App() {
       // 那帖的已读同样本地先行，角标不在切过去后延迟消失闪一下。
       markOpenedThreadReadLocally(openThread);
       feedPositionRef.current = null;
-      storageSet(IN_THREAD_KEY, null);
+      durableSet(IN_THREAD_KEY, null);
       setTargetPost(null);
       setTargetBottom(false);
       setOpenChat(false);
@@ -3341,7 +3463,7 @@ export function App() {
       if (openThread !== null) {
         markOpenedThreadReadLocally(openThread);
         feedPositionRef.current = null;
-        storageSet(IN_THREAD_KEY, null);
+        durableSet(IN_THREAD_KEY, null);
         setTargetPost(null);
         setTargetAnnotation(null);
         setTargetBottom(false);
@@ -3355,7 +3477,7 @@ export function App() {
       if (openThread !== null) {
         markOpenedThreadReadLocally(openThread);
         feedPositionRef.current = null;
-        storageSet(IN_THREAD_KEY, null);
+        durableSet(IN_THREAD_KEY, null);
         setTargetPost(null);
         setTargetAnnotation(null);
         setTargetBottom(false);
@@ -3433,7 +3555,7 @@ export function App() {
       if (action.type === "delete_source" && action.currentThreadDeleted) {
         // 正读的文章随来源一起删了：回信息流，不留在空页。
         feedPositionRef.current = null;
-        storageSet(IN_THREAD_KEY, null);
+        durableSet(IN_THREAD_KEY, null);
         setTargetPost(null);
         setTargetAnnotation(null);
         setTargetBottom(false);
@@ -3618,7 +3740,7 @@ export function App() {
     markOpenedThreadReadLocally(openThread);
     allowFeedApply();
     queryClient.invalidateQueries({ queryKey: ["feed", tab] });
-    storageSet(IN_THREAD_KEY, null);
+    durableSet(IN_THREAD_KEY, null);
     setTargetPost(null);
     setTargetBottom(false);
     setOpenChat(false);
@@ -5717,10 +5839,10 @@ const FeedChat = memo(function FeedChat({
   // 展开状态随走随存（同帖子页 chat-open）：下拉/外壳重载回来
   // 面板还在，不塌成头像钮。草稿本来就存，两件一起恢复原样。
   const [open, setOpen] = useState(
-    () => storageGet("muse-cha-shui-jian:chat-open:feed") === "1",
+    () => durableGet("muse-cha-shui-jian:chat-open:feed") === "1",
   );
   useEffect(() => {
-    storageSet("muse-cha-shui-jian:chat-open:feed", open ? "1" : "0");
+    durableSet("muse-cha-shui-jian:chat-open:feed", open ? "1" : "0");
   }, [open]);
   // 开合上报 App 的冻结门控（mainFrozen）。
   useEffect(() => {
@@ -5961,15 +6083,6 @@ const FeedChat = memo(function FeedChat({
   const effectiveHistoryWindow =
     historyWindow +
     Math.max(0, messages.length - (historyBaseCountRef.current ?? messages.length));
-  // 面板高度等真数据回来再量定（见 useLockedPanelHeight 注释）：
-  // 快照首帧面板自然高度已对，真数据回来量定锁死；快照缺失时
-  // 空面板不锁，数据到位长到应有高度再锁，不压扁历史区。
-  const panelHeight = useLockedPanelHeight(
-    open,
-    panelRef,
-    historyRef,
-    chat.data !== undefined,
-  );
   const lastMsg = messages[messages.length - 1];
   // 双系统：第一条已落地但补条在途（moreComing），重载后也算
   // 还在等——输入保持停用、占位说还在核对，末条到或超时放开。
@@ -5990,6 +6103,20 @@ const FeedChat = memo(function FeedChat({
   const waitingActive =
     waiting !== null && !replyArrived && Date.now() - waiting.since < 15 * 60_000;
   const thinking = waitingActive || awaitingReply;
+  // 面板高度等真数据回来再量定（见 useLockedPanelHeight 注释）：
+  // 快照首帧面板自然高度已对，真数据回来量定锁死；快照缺失时
+  // 空面板不锁，数据到位长到应有高度再锁，不压扁历史区。他发
+  // 出一轮（等待态起、自己的气泡落地）计数上跳，面板重测长
+  // 高；她的回复落地计数回落，不撑面板。
+  const panelHeight = useLockedPanelHeight(
+    open,
+    panelRef,
+    historyRef,
+    chat.data !== undefined,
+    messages.filter((m) => m.author === "user" && m.kind === "chat").length *
+      2 +
+      (thinking ? 1 : 0),
+  );
   const checking =
     awaitingSupplement ||
     (waitingActive && supplementPending(data?.discussion, waiting.baselineId));
@@ -6381,7 +6508,7 @@ const FeedChat = memo(function FeedChat({
               thinking={thinking}
             />
           </div>
-          <div className="relative shrink-0 border-t border-[var(--border)] px-4 pb-3 pt-3">
+          <div data-chat-composer className="relative shrink-0 border-t border-[var(--border)] px-4 pb-3 pt-3">
             {/* 提示悬浮在输入框上方、不占布局：以前它在文档流里，
                 发送/批准时出现、几秒后消失，面板高度跟着跳两下，
                 背后的页面像被刷了一遍。 */}
@@ -7044,7 +7171,7 @@ const ThreadView = memo(function ThreadView({
   const queryClient = useQueryClient();
   // 上一页生命就停在这帖里、没主动离开 = 页面被重载过：聊聊展开状态、
   // 没发完的话、读到的位置都按存下的恢复；从推荐流新点进来则从头看。
-  const [restored] = useState(() => storageGet(IN_THREAD_KEY) === String(bbsId));
+  const [restored] = useState(() => durableGet(IN_THREAD_KEY) === String(bbsId));
   // 输入文字住在 ChatComposer 里（打字不重渲整棵帖子页，楼层列与
   // 面板其余部分不动）；这里只记有无文字翻转，给拟稿钮 aria 用。
   const [hasDraftText, setHasDraftText] = useState(
@@ -7097,7 +7224,7 @@ const ThreadView = memo(function ThreadView({
   // 原地不动。点面板头头像名字 ∨ 或点聊天界面之外收回头像钮。
   const [chatOpen, setChatOpen] = useState(() =>
     restored
-      ? storageGet(`muse-cha-shui-jian:chat-open:${bbsId}`) === "1"
+      ? durableGet(`muse-cha-shui-jian:chat-open:${bbsId}`) === "1"
       : // 从卡片的「聊聊」进来，直接展开讨论串；点标题/评论进来收起。
         openChat,
   );
@@ -7127,7 +7254,7 @@ const ThreadView = memo(function ThreadView({
   // 整串楼还在加载时先落在那楼并记下它在视口里的偏移，补齐的楼
   // 插到它上面时按偏移对回去，眼前那楼不跑位；他手动滚动后锚点
   // 作废，补楼落地、目标楼迟到都不再强拉。手动滚走记进
-  // sessionStorage，重载回来也不强拉（新点进来清掉旧记号）。
+  // 跨会话存（durable），重载/重进回来也不强拉（新点进来清掉旧记号）。
   const landingMovedKey = (floor: number) =>
     `muse-cha-shui-jian:landing-moved:${bbsId}:${floor}`;
   const landingRef = useRef<{
@@ -7144,7 +7271,7 @@ const ThreadView = memo(function ThreadView({
           floor: targetPost,
           annotationId: targetAnnotation,
           top: null,
-          userMoved: restored && storageGet(landingMovedKey(targetPost)) === "1",
+          userMoved: restored && durableGet(landingMovedKey(targetPost)) === "1",
           pending: true,
         }
       : targetBottom
@@ -7157,7 +7284,7 @@ const ThreadView = memo(function ThreadView({
     const landing = landingRef.current;
     if (!landing || landing.userMoved) return;
     landing.userMoved = true;
-    if (landing.floor > 0) storageSet(landingMovedKey(landing.floor), "1");
+    if (landing.floor > 0) durableSet(landingMovedKey(landing.floor), "1");
   };
   // 程序滚动记下期望位置：滚动事件偏离它就是手动滚了。
   const setScrollerTop = (top: number) => {
@@ -7287,7 +7414,7 @@ const ThreadView = memo(function ThreadView({
   // 头像上方一枚 ↑。滞回同到底钮，阈值边不反复翻面。
   const [nearTop, setNearTop] = useState(() =>
     restored
-      ? Number(storageGet(`muse-cha-shui-jian:thread-scroll:${bbsId}`) ?? 0) <= 500
+      ? Number(durableGet(`muse-cha-shui-jian:thread-scroll:${bbsId}`) ?? 0) <= 500
       : !(targetPost !== null && targetPost > 1) && !targetBottom,
   );
   // 最后一楼后面加载最新楼（仓库 4a69b17 + 69d601b，取代 0c2eb0f
@@ -7387,9 +7514,9 @@ const ThreadView = memo(function ThreadView({
   moreFloorsRef.current = moreFloors;
 
   useEffect(() => {
-    storageSet(IN_THREAD_KEY, String(bbsId));
+    durableSet(IN_THREAD_KEY, String(bbsId));
     // 新点进来（不是重载恢复）：清掉上次手动滚走的记号，这次照常落楼。
-    if (!restored && targetPost !== null) storageSet(landingMovedKey(targetPost), null);
+    if (!restored && targetPost !== null) durableSet(landingMovedKey(targetPost), null);
     // landingMovedKey 只拼字符串，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bbsId]);
@@ -7417,7 +7544,7 @@ const ThreadView = memo(function ThreadView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bbsId]);
   useEffect(() => {
-    storageSet(`muse-cha-shui-jian:chat-open:${bbsId}`, chatOpen ? "1" : "0");
+    durableSet(`muse-cha-shui-jian:chat-open:${bbsId}`, chatOpen ? "1" : "0");
   }, [bbsId, chatOpen]);
   // 点聊天界面之外（帖子区等）自动收起成漂浮头像钮（仓库 ed5b612）；
   // 未发草稿留在输入框与本地存储里，展开还在。这一指只管
@@ -7463,7 +7590,7 @@ const ThreadView = memo(function ThreadView({
         ) {
           markLandingMoved();
         }
-        storageSet(
+        durableSet(
           `muse-cha-shui-jian:thread-scroll:${bbsId}`,
           String(Math.round(scroller.scrollTop)),
         );
@@ -7682,14 +7809,6 @@ const ThreadView = memo(function ThreadView({
       ),
     );
   }, [thread.data, lang, mainFrozen]);
-  // 面板高度等真数据回来再量定（同随处聊，见 useLockedPanelHeight
-  // 注释）：点卡片聊聊进帖时讨论还在拉，空面板先不锁。
-  const dockHeight = useLockedPanelHeight(
-    chatOpen,
-    dockRef,
-    historyRef,
-    thread.data !== undefined,
-  );
   // 标题跟着主楼的语言选择走（标题是主楼的题头）：主楼切回
   // 原文，标题也切回原文；别的楼各切各的，不动标题。
   const mainPost = data?.posts.find((post) => post.number === 1);
@@ -7870,7 +7989,7 @@ const ThreadView = memo(function ThreadView({
     if (!restored || scrollRestoredRef.current || !data?.card) return;
     if ((targetPost !== null || targetBottom) && !landingRef.current?.userMoved) return;
     scrollRestoredRef.current = true;
-    const saved = Number(storageGet(`muse-cha-shui-jian:thread-scroll:${bbsId}`) ?? 0);
+    const saved = Number(durableGet(`muse-cha-shui-jian:thread-scroll:${bbsId}`) ?? 0);
     if (saved > 0) setScrollerTop(saved);
     // 恢复到的位置就是视口锚：整串补楼插到上面时保住这一楼。
     recordViewportAnchor();
@@ -7964,6 +8083,20 @@ const ThreadView = memo(function ThreadView({
         (m) => m.kind === "chat" || m.kind === "draft",
       ),
     [data?.discussion],
+  );
+  // 面板高度等真数据回来再量定（同随处聊，见 useLockedPanelHeight
+  // 注释）：点卡片聊聊进帖时讨论还在拉，空面板先不锁。他发出一
+  // 轮（等待态起、自己的气泡落地）计数上跳，面板重测长高；她
+  // 的回复落地计数回落，不撑面板。
+  const dockHeight = useLockedPanelHeight(
+    chatOpen,
+    dockRef,
+    historyRef,
+    thread.data !== undefined,
+    chatMessages.filter((m) => m.author === "user" && m.kind === "chat")
+      .length *
+      2 +
+      (thinking ? 1 : 0),
   );
   useChatScroll(historyRef, chatOpen, Boolean(data), chatMessages, String(bbsId));
   useChatTimingRender(bbsId, chatOpen, chatMessages);
@@ -8417,7 +8550,7 @@ const ThreadView = memo(function ThreadView({
       userMoved: false,
       pending: true,
     };
-    storageSet(landingMovedKey(number), null);
+    durableSet(landingMovedKey(number), null);
     if (!data?.posts.some((p) => p.number === number)) {
       setPendingJump(number);
       setWaitingForTarget(true);
@@ -8464,7 +8597,7 @@ const ThreadView = memo(function ThreadView({
       userMoved: false,
       pending: true,
     };
-    storageSet(landingMovedKey(anchorFloor), null);
+    durableSet(landingMovedKey(anchorFloor), null);
     if (document.getElementById(`annotation-${row.id}`)) {
       if (landOnAnnotation(row.id, anchorFloor))
         setHighlightedAnnotation(row.id);
@@ -9432,7 +9565,7 @@ const ThreadView = memo(function ThreadView({
                   </div>
                 </div>
 
-              <div className="relative shrink-0 border-t border-[var(--border)] px-4 pb-3 pt-3">
+              <div data-chat-composer className="relative shrink-0 border-t border-[var(--border)] px-4 pb-3 pt-3">
                 {/* 提示悬浮在输入框上方、不占布局：以前它在文档流
                     里，发送/批准/改稿时出现、几秒后消失，面板高度
                     跟着跳两下，背后的帖子像被刷了一遍。 */}
