@@ -3053,7 +3053,9 @@ async function translateFloorRow(
 // 译一篇帖子并缓存（仓库 4771942）：标题+正文+楼层+批注译成
 // 所选界面语言、按语言落缓存列，原文留着切回。只供显式整篇
 // 请求（translateThread）；自动翻译积压已撤（他 2026-12-28
-// 定翻译不自动做），帖子页/卡片点楼走 translateFloorRow。
+// 定翻译不自动做，2026-12-29 只留正式评分后译卡片楼一格，
+// 见 queueCardFloorTranslation），帖子页/卡片点楼走
+// translateFloorRow。
 // visibleOnly 时
 // 只译卡片上看得见的楼（最高分楼+最后一楼），中间楼等点那楼。
 // 已译/同语言直接回现状；失败记时刻留账，再译等下一次显式请求。
@@ -4340,6 +4342,7 @@ async function saveAnnotationCore(
     await saveSetting(ctx, `formal_scored_floor:${args.bbsId}`, String(maxFloor));
     await saveSetting(ctx, `formal_scored_at:${args.bbsId}`, String(Date.now()));
     await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
+    queueCardFloorTranslation(ctx, args.bbsId);
     return { ok: true, saved: false };
   }
   // 逐楼短评各记一条 annotation 行、挂各自楼下，批总结随后
@@ -4408,6 +4411,7 @@ async function saveAnnotationCore(
   // 慢轮询带回、挂各自楼下不推阅读位置，没开就静默落库、
   // 下次进帖摆在各楼下；分数/理由/每楼分回「推荐」/下拉
   // 整表生效时按正式分重排（仓库 105d248），都不靠这里推。
+  queueCardFloorTranslation(ctx, args.bbsId);
   return {
     ok: true,
     saved:
@@ -4418,6 +4422,109 @@ async function saveAnnotationCore(
       scoreChanged ||
       !wasScored,
   };
+}
+
+// 正式评分落地后只译推荐卡片要显示的那一楼（2026-12-29 他
+// 定，手动点译的唯一例外）：评分把外文帖纳入推荐流，卡片就
+// 直接摆译文，不等他点「翻译」；进帖其余楼照旧点哪楼译哪
+// 楼。译的是标题+最高分楼（卡片看得见的单元，半译不算译
+// 好），走点译同一条 translateFloorRow、按语言落同一份缓存，
+// 原文保留可切回。为什么不让评分那趟顺手输出译文：评分摘
+// 录每楼截了开头（scoringDigest），长楼/报刊全文模型没看
+// 全，译出来是半截，落进缓存还会冒充整楼译文、手动点译都
+// 不再重译；最高分楼也得每楼分全落地、与旧楼分合并后才认
+// 得准（同分取靠前，与 getFeed 卡片同一口径）。所以评分落
+// 地后服务端认准那一楼、只译它一楼——多一趟小推理，只花在
+// 真进推荐流（isFeedWorthy 且没收藏/不是自己的帖）的外文
+// 卡上，同语言/已译缓存直接跳过。脱钩跑、不推失效：译好静
+// 默落库，下次回「推荐」/下拉整表生效时卡片换译文；译失
+// 败什么都不留，卡片照旧停原文摆「翻译」钮手动点。增量重
+// 评最高分楼换人时新那楼同样补译，旧楼译文缓存留着不删。
+const cardTranslationInFlight = new Set<number>();
+
+function queueCardFloorTranslation(ctx: Ctx, bbsId: number): void {
+  if (cardTranslationInFlight.has(bbsId)) return;
+  cardTranslationInFlight.add(bbsId);
+  void translateCardFloorAfterScoring(ctx, bbsId)
+    .catch(() => {})
+    .finally(() => cardTranslationInFlight.delete(bbsId));
+}
+
+async function translateCardFloorAfterScoring(
+  ctx: Ctx,
+  bbsId: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const [thread] = await db
+    .select()
+    .from(schema.threads)
+    .where(eq(schema.threads.bbsId, bbsId));
+  if (
+    !thread ||
+    thread.dismissed ||
+    thread.pinned ||
+    thread.favorited === 1 ||
+    isOwnThread(thread) ||
+    !formallyScored(thread)
+  ) {
+    return;
+  }
+  // 进不进推荐流认 getFeed 同一道门：正式分够格，或聊过/有
+  // 未读引用留着的；低分沉底的外文帖不花这趟翻译。
+  const [discussed] = await db
+    .select({ id: schema.discussions.id })
+    .from(schema.discussions)
+    .where(
+      and(
+        eq(schema.discussions.threadBbsId, bbsId),
+        ne(schema.discussions.kind, "action"),
+        ne(schema.discussions.kind, "annotation"),
+      ),
+    )
+    .limit(1);
+  const [unread] = await db
+    .select({ bbsId: schema.notifications.bbsId })
+    .from(schema.notifications)
+    .where(
+      and(
+        eq(schema.notifications.threadBbsId, bbsId),
+        eq(schema.notifications.readLocal, 0),
+      ),
+    )
+    .limit(1);
+  if (
+    !isFeedWorthy(thread, Boolean(discussed || unread), await loadProfile(ctx))
+  ) {
+    return;
+  }
+  const scored = await db
+    .select()
+    .from(schema.posts)
+    .where(
+      and(
+        eq(schema.posts.threadBbsId, bbsId),
+        isNotNull(schema.posts.score),
+      ),
+    )
+    .orderBy(asc(schema.posts.number));
+  let best: (typeof scored)[number] | null = null;
+  for (const post of scored) {
+    if (!post.body || post.score === null) continue;
+    if (!best || post.score > (best.score ?? -Infinity)) best = post;
+  }
+  if (!best) return;
+  const lang = await uiLang(ctx);
+  const titleNeeds =
+    !translatedTitle(thread, lang) &&
+    textNeedsTranslation(thread.title, "", lang);
+  // 主楼是卡片楼时正文认 excerpt 缓存（toCard 同口径）：标
+  // 题/摘录任一没译好都要译；别的楼只认那楼自己的缓存。
+  const floorNeeds =
+    best.number === 1
+      ? threadNeedsTranslation(thread, lang)
+      : floorNeedsTranslation(best.body, floorCachedOf(best, lang), lang);
+  if (!titleNeeds && !floorNeeds) return;
+  await translateFloorRow(ctx, thread, best.number, { includeTitle: true });
 }
 
 // 整批正式评的返回形状：一批至多六篇一次调用、一次返回全部
@@ -4766,7 +4873,9 @@ async function annotationState(
 // 后踢一脚不等它（界面另调 backgroundCatchUp 动作兜底，进程
 // 没留住这趟也不丢——下次打开/巡帖还会补）。翻译不自动做
 // （他 2026-12-28 定）：没译的停原文摆翻译钮，点哪楼译哪楼，
-// 补活不再扫翻译积压。评注慢慢做，不挡任何人看新楼。
+// 补活不扫翻译积压；唯一例外是正式评落地后只译推荐卡片
+// 显示的那一楼（queueCardFloorTranslation）。评注慢慢做，不
+// 挡任何人看新楼。
 async function backgroundCatchUp(
   ctx: Ctx,
   threadIds: number[],
@@ -5878,7 +5987,7 @@ export const Actions = {
   }),
 
   backgroundCatchUp: defineAction({
-    description: "后台补活：给最近落地的帖派正式评注（一批至多六篇合并一次调用、整批一次返回落库）。界面在信息流显示完/巡帖回来后调，不挡看帖；同步落地时服务端也会踢一脚，这里是兜底。翻译不自动做，页面翻译钮点哪楼译哪楼。threadIds 省略时扫最近 60 帖。",
+    description: "后台补活：给最近落地的帖派正式评注（一批至多六篇合并一次调用、整批一次返回落库）。界面在信息流显示完/巡帖回来后调，不挡看帖；同步落地时服务端也会踢一脚，这里是兜底。翻译不自动做（正式评落地后只自动译推荐卡片显示的那一楼连标题并缓存，其余楼页面翻译钮点哪楼译哪楼）。threadIds 省略时扫最近 60 帖。",
     request: z.object({
       threadIds: z.array(z.number().int().min(1)).max(60).optional(),
     }),
@@ -5893,7 +6002,7 @@ export const Actions = {
   }),
 
   saveAnnotation: defineAction({
-    description: "Muse后台写好的逐楼评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即；Muse 自己发的帖不派评注）。评注规范形两层并存：一帖一条，summary 是批总结（几楼到几楼的总结性评注，挂该批最后一楼下），floorAnnotations 是逐楼短评（每条 number 楼号+body 评注，服务端拆分记录到相应楼下显示）；有价值的楼才写短评（值得回、值得细读、有新判断），整批无价值 summary 传空串、floorAnnotations 传空数组，理由与分数照常落地、游标照常推进，不反复派评。这一批只有一楼时不另写批总结，判断并进那一楼的逐楼评注；服务端按这一趟评的楼层跨度认批总结，跨两楼以上才标批总结（界面画收束淡线），单楼一批送来的 summary 按那一楼的评注落地、不带线。正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到别的楼带 #N 楼（界面渲染成可点跳楼），评注正文不用自报楼号。评注不进聊天历史，逐楼短评挂各自楼下、批总结挂该批最后一楼下，原评注留在它那楼下不删，threads 只存批总结（没写总结时存得分最高那楼的短评）供卡片显示。body 是旧单条形兼容（按批总结收），新调用用 summary+floorAnnotations。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂各自楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
+    description: "Muse后台写好的逐楼评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即；Muse 自己发的帖不派评注）。评注规范形两层并存：一帖一条，summary 是批总结（几楼到几楼的总结性评注，挂该批最后一楼下），floorAnnotations 是逐楼短评（每条 number 楼号+body 评注，服务端拆分记录到相应楼下显示）；有价值的楼才写短评（值得回、值得细读、有新判断），整批无价值 summary 传空串、floorAnnotations 传空数组，理由与分数照常落地、游标照常推进，不反复派评。这一批只有一楼时不另写批总结，判断并进那一楼的逐楼评注；服务端按这一趟评的楼层跨度认批总结，跨两楼以上才标批总结（界面画收束淡线），单楼一批送来的 summary 按那一楼的评注落地、不带线。正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到别的楼带 #N 楼（界面渲染成可点跳楼），评注正文不用自报楼号。评注不进聊天历史，逐楼短评挂各自楼下、批总结挂该批最后一楼下，原评注留在它那楼下不删，threads 只存批总结（没写总结时存得分最高那楼的短评）供卡片显示。body 是旧单条形兼容（按批总结收），新调用用 summary+floorAnnotations。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂各自楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。落地后服务端顺带只把推荐卡片要显示的那一楼（最高分楼，同分靠前）连标题译成界面语言缓存——真进推荐流的外文卡直接显示译文，其余楼不自动译、进帖点哪楼译哪楼；同语言/已译/低分沉底不译，译失败卡片照旧停原文摆翻译钮。",
     request: z.object({
       bbsId: z.number().int().min(1),
       summary: z.string().trim().max(800).optional(),
