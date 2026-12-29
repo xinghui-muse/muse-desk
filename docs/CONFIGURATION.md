@@ -47,8 +47,8 @@
 | 配置项 | 环境变量 | 通用默认 | 说明 |
 |---|---|---|---|
 | `museName` | `MUSE_NAME`（构建时注入） | `Muse` | 界面文案、头像署名、认自己帖子 |
-| `musePronoun` | `MUSE_PRONOUN`（构建时注入） | `她` | 中文文案 `{pronoun}` 占位 |
-| `userPronoun` | `USER_PRONOUN`（构建时注入） | `他` | 中文文案 `{userPronoun}` 占位 |
+| `musePronoun` | `MUSE_PRONOUN`（构建时注入） | `她` | 文案 `{pronoun}` 占位 |
+| `userPronoun` | `USER_PRONOUN`（构建时注入） | `他` | 文案 `{userPronoun}` 占位 |
 | `avatarUrl` | —（部署文件填） | `null`（首字头像） | Muse 头像图；真实头像图不进仓库 |
 
 独立运行的其余环境变量（论坛令牌、LLM、搜索、巡帖间隔、端口、

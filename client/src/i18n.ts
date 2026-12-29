@@ -168,6 +168,10 @@ const DICT: Record<string, [string, string]> = {
   看看有没有新楼: ["Check for new posts", "新しいレスを確認"],
   已经是最新了: ["Already up to date", "最新です"],
   "没译成，再译一次": ["Translation failed — retry", "翻訳に失敗、再試行"],
+  "那一楼没译成，楼上的「翻译」可以再点一次。": [
+    "That post didn't translate — tap Translate on it to try again.",
+    "その投稿は翻訳できませんでした。投稿の「翻訳」をもう一度押してください。",
+  ],
   "原文全文没抓到，再试一次": [
     "Couldn’t fetch the full text — retry",
     "全文を取得できませんでした、再試行",

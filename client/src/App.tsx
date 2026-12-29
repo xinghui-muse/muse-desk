@@ -2087,11 +2087,22 @@ export function App() {
     const onFocusOut = (e: FocusEvent) => {
       if (!editable(e.relatedTarget)) setInputFocused(false);
     };
+    // 输入框被卸载/键盘收起时 focusout 不一定来（iOS 上关聊天
+    // 面板就是一例）：冻结标记卡住不放，后台更新与亲手点译的
+    // 译文都排队不进画面，点「翻译」看着像没反应（他 2026-12-29
+    // 实况，译文其实已落库）。手指点到非输入处即算输入结束；
+    // 聊天还开着时 feedChatOpen/threadChatOpen 照旧冻结，不受
+    // 这一条影响。
+    const onPointerDown = (e: PointerEvent) => {
+      if (!editable(e.target)) setInputFocused(false);
+    };
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", onFocusOut);
+    document.addEventListener("pointerdown", onPointerDown);
     return () => {
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", onFocusOut);
+      document.removeEventListener("pointerdown", onPointerDown);
     };
   }, []);
   useEffect(() => {
@@ -2664,6 +2675,7 @@ export function App() {
     manualDone: boolean;
     manualExpired: boolean;
     pendingTranslation: Set<number>;
+    pendingBefore: Set<number>;
     frozen: boolean;
     committed: boolean;
   } | null>(null);
@@ -2714,7 +2726,11 @@ export function App() {
             restoredFeedSnapshotRef.current));
       // 点译待换集合传副本：合并会删掉已换上的，渲染推导若被丢弃
       // 不许把待换标记提前消费，提交时才把副本认作真集合。
+      // pendingBefore 记合并前的样子，提交时算出真消费掉的，
+      // 其余与真集合取并集——推导与提交之间他又点译的卡不许
+      // 被旧副本盖掉（盖掉就是译好带回来也不换、看着没反应）。
       const pendingTranslation = new Set(pendingCardTranslationRef.current);
+      const pendingBefore = new Set(pendingTranslation);
       let result: { tab: Tab; source: string; data: Feed } | null;
       if (willApply) {
         // 同页签同来源生效并集合并，已显示卡不被新一份挤出
@@ -2737,9 +2753,10 @@ export function App() {
         const merged = mergeFeedSnapshot(
           prev.data,
           incoming,
-          // 冻结期间点译待换也排队：传空集合，待换标记留在
-          // pendingTranslation 副本里不消费，解冻再换。
-          mainFrozen ? new Set<number>() : pendingTranslation,
+          // 亲手点译的那张卡不走冻结排队：冻结挡的是后台更新
+          // 惊动正读的页面，他点了翻译就是等这张卡换译文，
+          // 聊天开着/输入标记卡住时也照换，只换这一张。
+          pendingTranslation,
           mainFrozen,
         );
         result =
@@ -2756,6 +2773,7 @@ export function App() {
         manualDone,
         manualExpired,
         pendingTranslation,
+        pendingBefore,
         frozen: mainFrozen,
         committed: false,
       };
@@ -2777,7 +2795,16 @@ export function App() {
     derived.committed = true;
     const incoming = feed.data;
     const { prev, willApply, applyPending, manualDone, manualExpired } = derived;
-    pendingCardTranslationRef.current = derived.pendingTranslation;
+    // 待换集合提交取并集减真消费：推导与提交之间新点译的卡
+    // 在真集合里、不在副本里，直接认副本会把它们盖掉。
+    const consumedCards = [...derived.pendingBefore].filter(
+      (id) => !derived.pendingTranslation.has(id),
+    );
+    pendingCardTranslationRef.current = new Set(
+      [...pendingCardTranslationRef.current, ...derived.pendingTranslation].filter(
+        (id) => !consumedCards.includes(id),
+      ),
+    );
     if (manualDone || manualExpired) {
       manualPatrolRef.current = null;
       if (manualDone) {
@@ -3346,10 +3373,14 @@ export function App() {
       if (threadId && threadId !== openThread) {
         void api
           .translateFloor({ bbsId: threadId, floor: action.floor })
-          .then(() =>
-            queryClient.invalidateQueries({ queryKey: ["thread", threadId] }),
-          )
-          .catch(() => {});
+          .then((result) => {
+            queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
+            if (!result.translated)
+              setNotice(t("那一楼没译成，楼上的「翻译」可以再点一次。"));
+          })
+          .catch(() =>
+            setNotice(t("那一楼没译成，楼上的「翻译」可以再点一次。")),
+          );
         saveFeedPositionFromView();
         setTargetPost(action.floor);
         setTargetAnnotation(null);
@@ -4585,8 +4616,9 @@ const ThreadCard = memo(function ThreadCard({
                     includeTitle: true,
                   })
                   .then((result) => {
-                    if (!result.translated && !result.fetched)
-                      setTranslateFailed(true);
+                    // 没译成就照实标失败（同帖子页楼层）：抓回
+                    // 原文但翻译没成也不能装没事。
+                    if (!result.translated) setTranslateFailed(true);
                     // 只失效正看的这一页签/来源：以前 ["feed"]
                     // 前缀把四个页签全标过期，没在看的页签切
                     // 过去时 switchTab 本就会失效目标页签。
@@ -7497,6 +7529,7 @@ const ThreadView = memo(function ThreadView({
     frozen: boolean;
     result: ThreadData;
     pendingFloors: Set<number>;
+    pendingBefore: Set<number>;
     committed: boolean;
   } | null>(null);
   const pendingFloorTranslationRef = useRef(new Set<number>());
@@ -7592,6 +7625,8 @@ const ThreadView = memo(function ThreadView({
       data = cached.result;
     } else {
       const pendingFloors = new Set(pendingFloorTranslationRef.current);
+      // 合并前的样子留一份，提交时算真消费（同信息流待换集合）。
+      const pendingBefore = new Set(pendingFloors);
       const awaitedLanding =
         (refreshing !== null && refreshingDone(refreshing, incoming)) ||
         waitingForTarget ||
@@ -7601,8 +7636,10 @@ const ThreadView = memo(function ThreadView({
       const result = mergeThreadSnapshot(displayedThreadRef.current, incoming, {
         awaitedLanding,
         langChanged: displayedLangRef.current !== lang,
-        // 冻结期间点译待换排队：传空集合，标记留在副本不消费。
-        pendingFloors: mainFrozen ? new Set<number>() : pendingFloors,
+        // 亲手点译的那一楼不走冻结排队（同信息流卡片）：他点
+        // 了就是等这一楼换译文，聊天开着/输入标记卡住也照换，
+        // 只换这一楼，其余冻结照旧。
+        pendingFloors,
         frozen: mainFrozen,
       });
       derivedThreadRef.current = {
@@ -7611,6 +7648,7 @@ const ThreadView = memo(function ThreadView({
         frozen: mainFrozen,
         result,
         pendingFloors,
+        pendingBefore,
         committed: false,
       };
       data = result;
@@ -7632,7 +7670,17 @@ const ThreadView = memo(function ThreadView({
     displayedThreadRef.current = derived.result;
     // 冻结期间不认新语言已生效，解冻重算时 langChanged 还成立。
     if (!mainFrozen) displayedLangRef.current = derived.lang;
-    pendingFloorTranslationRef.current = derived.pendingFloors;
+    // 待换集合提交取并集减真消费（同信息流）：推导与提交之间
+    // 新点译的楼不许被旧副本盖掉，盖掉就是译文落库了页面也
+    // 不换、按钮回「翻译」、没有任何提示（他 2026-12-29 实况）。
+    const consumedFloors = [...derived.pendingBefore].filter(
+      (floor) => !derived.pendingFloors.has(floor),
+    );
+    pendingFloorTranslationRef.current = new Set(
+      [...pendingFloorTranslationRef.current, ...derived.pendingFloors].filter(
+        (floor) => !consumedFloors.includes(floor),
+      ),
+    );
   }, [thread.data, lang, mainFrozen]);
   // 面板高度等真数据回来再量定（同随处聊，见 useLockedPanelHeight
   // 注释）：点卡片聊聊进帖时讨论还在拉，空面板先不锁。
@@ -8640,12 +8688,15 @@ const ThreadView = memo(function ThreadView({
       });
     },
     onSuccess: (result, floor) => {
-      if (!result.translated && !result.fetched) {
+      // 没译成就照实标失败：抓回了原文全文（fetched）但翻译
+      // 没成时以前只失效重取、不标失败，楼上什么都不变，
+      // 看着像点了没反应。原文抓回来了照样带回显示。
+      if (!result.translated) {
         pendingFloorTranslationRef.current.delete(floor);
         setFloorTranslateFailed((prev) => new Set(prev).add(floor));
-      } else {
-        queryClient.invalidateQueries({ queryKey: ["thread", bbsId] });
       }
+      if (result.translated || result.fetched)
+        queryClient.invalidateQueries({ queryKey: ["thread", bbsId] });
     },
     onError: (_error, floor) => {
       pendingFloorTranslationRef.current.delete(floor);
