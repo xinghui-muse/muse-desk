@@ -9819,7 +9819,7 @@ function ProfilePanel({
     },
     onError: () => setNotice(t("没改成，再试一次。")),
   });
-  // 桌上的读物排在面板最上面（仓库 f755cae，他定的）；我们认同的事紧随其后方便看（仓库 728599f）：待点头的可
+  // 界面语言在面板顶部（他 2026-12-29 定），其下桌上的读物（仓库 f755cae）；我们认同的事在读物之后方便看（仓库 728599f）：待点头的可
   // 批准/算了，待提炼的等同步，已进记忆的显示提炼正文，可标为过期
   // （与撤销分开，仓库 aa5dc97；按钮叫「标为过期」不叫「过期了」，
   // 免得误读成状态）、已过期可恢复、可删。每条带对应帖子标题，点
@@ -9960,6 +9960,35 @@ function ProfilePanel({
             {notice}
           </p>
         )}
+
+        {/* 界面语言摆面板顶部（他 2026-12-29 定）：打开面板
+            第一眼就够得着，不用滚过读物清单去找。 */}
+        <section className="mt-5">
+          <h3 className="font-serif text-[17px] font-semibold">{t("界面语言")}</h3>
+          <div className="mt-2 flex gap-2" role="group" aria-label={t("界面语言")}>
+            {(
+              [
+                ["zh", "中文"],
+                ["en", "English"],
+                ["ja", "日本語"],
+              ] as [UiLang, string][]
+            ).map(([code, label]) => (
+              <button
+                key={code}
+                type="button"
+                aria-pressed={lang === code}
+                onClick={() => onLanguage(code)}
+                className={`rounded-full border px-4 py-1.5 text-sm ${
+                  lang === code
+                    ? "border-[var(--gold)] font-medium text-[var(--gold)]"
+                    : "border-[var(--border)] text-[var(--dim)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </section>
 
         <section className="mt-5">
           <h3 className="font-serif text-[17px] font-semibold">{t("桌上的读物")}</h3>
@@ -10158,33 +10187,6 @@ function ProfilePanel({
               </button>
             </div>
           </form>
-        </section>
-
-        <section className="mt-5">
-          <h3 className="font-serif text-[17px] font-semibold">{t("界面语言")}</h3>
-          <div className="mt-2 flex gap-2" role="group" aria-label={t("界面语言")}>
-            {(
-              [
-                ["zh", "中文"],
-                ["en", "English"],
-                ["ja", "日本語"],
-              ] as [UiLang, string][]
-            ).map(([code, label]) => (
-              <button
-                key={code}
-                type="button"
-                aria-pressed={lang === code}
-                onClick={() => onLanguage(code)}
-                className={`rounded-full border px-4 py-1.5 text-sm ${
-                  lang === code
-                    ? "border-[var(--gold)] font-medium text-[var(--gold)]"
-                    : "border-[var(--border)] text-[var(--dim)]"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
         </section>
 
         <section className="mt-5">
