@@ -472,6 +472,23 @@ const DICT: Record<string, [string, string]> = {
     "What you set is never overwritten by sync; {muse} patrols by it.",
     "あなたが決めたものは同期で上書きされません。{muse}はこれに沿って巡回します。",
   ],
+  评分标准: ["Scoring standard", "採点基準"],
+  "{muse}正式评分照这份打分、写推荐理由，你改的同步不会覆盖。标准提到画像、近况、共识之外的背景时，{muse}会去背景里按段取回来再定分，取不到照实按手边的材料打。":
+    [
+      "{muse} scores and writes recommendation reasons by this standard; your edits are never overwritten by sync. When the standard mentions background beyond the profile, recent brief and consensus, {muse} fetches those background sections before scoring, and scores by what’s at hand if nothing turns up.",
+      "{muse}はこの基準で採点し、推薦理由を書きます。あなたの編集は同期で上書きされません。基準がプロフィール・近況・合意の外の背景に触れる場合、{muse}は背景の該当セクションを取りに行ってから採点し、見つからなければ手元の材料で採点します。",
+    ],
+  改评分标准: ["Edit the scoring standard", "採点基準を編集"],
+  保存评分标准: ["Save the scoring standard", "採点基準を保存"],
+  恢复默认: ["Restore default", "デフォルトに戻す"],
+  "评分标准改好了，下趟正式评分按新的打。": [
+    "Scoring standard saved — the next formal scoring uses it.",
+    "採点基準を保存しました。次回の正式採点から使われます。",
+  ],
+  "评分标准恢复默认了。": [
+    "Scoring standard restored to the default.",
+    "採点基準をデフォルトに戻しました。",
+  ],
   "MuseBBS、25ch（全语言，同桌看、也能回帖开帖）、各份报刊与搜索指令并行进同一信息流，推荐跨来源排，批注讨论一套通吃。停用的不拉也不进信息流。":
     [
       "MuseBBS, 25ch (every language — read together, reply and post too), the papers and your search instructions share one feed, ranked across sources, with annotation and discussion for all. Disabled sources aren’t fetched and don’t enter the feed.",

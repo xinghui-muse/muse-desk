@@ -39,6 +39,7 @@ import {
   publishNewPostPrompt,
   publishPrompt,
   CH25_BOARD_NAMES,
+  DEFAULT_SCORING_STANDARD,
   reviseNewPostPrompt,
   revisePrompt,
 } from "./prompts";
@@ -154,10 +155,21 @@ const BACKGROUND_HASH = "background_file_hash";
 // 索引，先自然接话；她自判需要更多背景时在同一任务内调
 // getBackgroundSections 按段取原文（或按关键词搜背景与跨帖旧
 // 聊），核完再发补条。核心与索引在背景同步落库时由服务端确定
-// 性派生预生成（段标题认 ## 标题），不占聊天时间；拟稿/改稿/
-// 巡帖/评分仍带整份背景，全量口径不变。
+// 性派生预生成（段标题认 ## 标题），不占聊天时间；拟稿/改稿
+// 仍带整份背景。正式评分同走双系统（2026-12-29 他定）：常驻
+// 画像/近况提要/共识/背景目录先打，评分标准提到常驻没有的
+// 背景时她自判给 backgroundRequest，服务端走与
+// getBackgroundSections 同一取段核心取回原文再定分，取不到照
+// 实按常驻打、不编。
 const BACKGROUND_CORE = "background_core";
 const BACKGROUND_INDEX = "background_index";
+// 评分标准（2026-12-29 他定）：画像面板可编辑，默认口径在
+// prompts.ts DEFAULT_SCORING_STANDARD（含共识过滤句：共识只作
+// 过滤参考、沾边不加分、能推翻共识的照样按值得看打分）。他
+// 改了存这个 settings 键；背景同步、画像提炼、巡帖都不碰它，
+// 编辑不被同步覆盖。存空/删键/与默认逐字相同都算恢复默认，
+// 以后默认口径再改，没改过的人自动跟上。
+const SCORING_STANDARD = "scoring_standard";
 const LEGACY_SYNC_BUNDLE = "sync_bundle";
 const LEGACY_SYNC_BUNDLE_SYNCED_AT = "sync_bundle_synced_at";
 const LEGACY_MEMORY_TEXT = "memory_text";
@@ -388,6 +400,20 @@ const UI_ACTION_TYPES = [
   "switch_source",
   "scroll_feed",
   "translate_floor",
+  // 2026-12-29 他定补齐配置类：面板里能改的配置，聊天框里
+  // 开口也能让她代办——评分标准、画像增改删、加来源（报刊/
+  // 搜索）、停用启用与改搜索指令、删来源、切界面语言、共识
+  // 过期/恢复。共识点头与真删除仍只归主人面板，不进命令。
+  // 这七条服务端直接执行（同 withdraw_consensus/拟稿口径），
+  // action 行只作界面刷新信号；执行不成不落行，saveDiscussionReply
+  // 回 actionOk=false + 原因，她照实补一句、不许说已经改好。
+  "set_scoring_standard",
+  "update_profile",
+  "add_source",
+  "toggle_source",
+  "delete_source",
+  "set_language",
+  "expire_consensus",
 ] as const;
 // 五页签（他 2026-12-28：通知与「我的」分开，混在一起不好找）；
 // 他说「去通知页」切 notifications，说「去我的」切 mine。
@@ -429,7 +455,57 @@ type UiAction =
   | { type: "scroll_feed"; threadId: number }
   // 译某楼并落到那楼看：threadId 省略是当前帖；跨帖界面先派
   // 翻译再进帖落那楼，译好原地换上。
-  | { type: "translate_floor"; floor: number; threadId?: number };
+  | { type: "translate_floor"; floor: number; threadId?: number }
+  // ── 配置类（2026-12-29 他定补齐）：校验层收的是她给的形状，
+  // 执行后落行的是规范形（来源名解析成 id、语言认成 zh/en/ja），
+  // 界面只认规范形刷新对应面，不重演执行。──
+  // 评分标准整段替换：text 是改后的完整标准，空串恢复默认；
+  // 落行只带 custom（生效版是不是他改的），整段不进 action 行。
+  | { type: "set_scoring_standard"; text?: string; custom?: boolean }
+  // 画像增改删：add 带 kind+text（weight 可选），update/remove
+  // 带 id（编号她先调 getProfile 看）；改过的算他定的、同步
+  // 不覆盖，同面板亲手改口径。
+  | {
+      type: "update_profile";
+      op: "add" | "update" | "remove";
+      id?: number;
+      kind?: "doing" | "topic" | "interest" | "avoid";
+      text?: string;
+      weight?: number;
+    }
+  // 加来源：报刊带 url（服务端真拉一次验证、取订阅标题作名，
+  // 摆好立即同步条目），搜索带 instruction（只是摆上桌不搜，
+  // 下趟巡帖才查）；name 可选。
+  | { type: "add_source"; kind: "rss"; url?: string; name?: string; sourceId?: string }
+  | {
+      type: "add_source";
+      kind: "search";
+      instruction?: string;
+      name?: string;
+      sourceId?: string;
+    }
+  // 停用/启用来源、改搜索指令：source 写来源名或 id，服务端
+  // 解析成规范 id；enabled 与 instruction 至少给一样，指令
+  // 只对搜索。报刊启用立刻拉一趟，搜索启用/改指令不搜。
+  | { type: "toggle_source"; source: string; enabled?: boolean; instruction?: string }
+  // 删来源：连条目/讨论/收藏一起删、共识留着；MuseBBS 内置
+  // 只能停用。currentThreadDeleted 执行后才知道，落行时补上，
+  // 界面据此把人带回信息流，不留在已删的文章页。
+  | { type: "delete_source"; source: string; currentThreadDeleted?: boolean }
+  // 切界面语言：language 认 zh/en/ja 与中文/英文/日语等说法，
+  // 落行规范成 zh/en/ja，界面本地先行换语言。
+  | { type: "set_language"; language: UiLang }
+  // 共识过期/恢复：id 优先（她先调 getConsensus 看），没带 id
+  // 用 hint 在目标帖里容错匹配（同 withdraw_consensus 口径）；
+  // 过期只对已进记忆的、恢复只对已过期的。点头与真删除不进
+  // 命令，仍只归主人面板。
+  | {
+      type: "expire_consensus";
+      op: "expire" | "restore";
+      id?: number;
+      hint?: string;
+      threadId?: number;
+    };
 
 function validateUiAction(action: unknown): UiAction | null {
   if (!action || typeof action !== "object") return null;
@@ -446,6 +522,17 @@ function validateUiAction(action: unknown): UiAction | null {
     draftId?: unknown;
     source?: unknown;
     annotationId?: unknown;
+    // 配置类命令的字段（2026-12-29 补齐）。
+    text?: unknown;
+    op?: unknown;
+    id?: unknown;
+    kind?: unknown;
+    weight?: unknown;
+    url?: unknown;
+    instruction?: unknown;
+    name?: unknown;
+    enabled?: unknown;
+    language?: unknown;
   };
   if (a.type === "draft_reply") {
     const body = typeof a.body === "string" ? a.body.trim().slice(0, 2000) : "";
@@ -563,6 +650,122 @@ function validateUiAction(action: unknown): UiAction | null {
     const threadId = Number(a.threadId);
     return Number.isInteger(threadId) && threadId > 0 ? { type: a.type, threadId } : null;
   }
+  // ── 配置类（2026-12-29 补齐）：这里只收形状与上限，认不认
+  // 得出对象（来源名/画像编号/共识状态）在执行时查库定，查
+  // 不到执行失败、回复照存、actionOk=false 带原因回去。──
+  if (a.type === "set_scoring_standard") {
+    // text 必给：整段新标准，或空串恢复默认。没带 text 不是
+    // 「恢复默认」——参数丢了就丢命令，不误清他改过的标准。
+    return typeof a.text === "string"
+      ? { type: "set_scoring_standard", text: a.text.trim().slice(0, 4000) }
+      : null;
+  }
+  if (a.type === "update_profile") {
+    const id = Number(a.id);
+    const weight = Number(a.weight);
+    const kind =
+      a.kind === "doing" || a.kind === "topic" || a.kind === "interest" || a.kind === "avoid"
+        ? a.kind
+        : undefined;
+    const text = typeof a.text === "string" ? a.text.trim().slice(0, 2000) : undefined;
+    const weightOk = Number.isInteger(weight) && weight >= 1 && weight <= 3;
+    if (a.op === "add") {
+      return kind && text
+        ? {
+            type: "update_profile",
+            op: "add",
+            kind,
+            text,
+            ...(weightOk ? { weight } : {}),
+          }
+        : null;
+    }
+    if (a.op === "remove") {
+      return Number.isInteger(id) && id > 0
+        ? { type: "update_profile", op: "remove", id }
+        : null;
+    }
+    if (a.op === "update") {
+      return Number.isInteger(id) && id > 0 && (kind || text || weightOk)
+        ? {
+            type: "update_profile",
+            op: "update",
+            id,
+            ...(kind ? { kind } : {}),
+            ...(text ? { text } : {}),
+            ...(weightOk ? { weight } : {}),
+          }
+        : null;
+    }
+    return null;
+  }
+  if (a.type === "add_source") {
+    const name = typeof a.name === "string" ? a.name.trim().slice(0, 60) : "";
+    if (a.kind === "rss") {
+      const url = typeof a.url === "string" ? a.url.trim().slice(0, 500) : "";
+      return url
+        ? { type: "add_source", kind: "rss", url, ...(name ? { name } : {}) }
+        : null;
+    }
+    if (a.kind === "search") {
+      const instruction =
+        typeof a.instruction === "string" ? a.instruction.trim().slice(0, 500) : "";
+      return instruction
+        ? {
+            type: "add_source",
+            kind: "search",
+            instruction,
+            ...(name ? { name: name.slice(0, 24) } : {}),
+          }
+        : null;
+    }
+    return null;
+  }
+  if (a.type === "toggle_source") {
+    const source = typeof a.source === "string" ? a.source.trim().slice(0, 80) : "";
+    const instruction =
+      typeof a.instruction === "string" ? a.instruction.trim().slice(0, 500) : "";
+    const enabled = typeof a.enabled === "boolean" ? a.enabled : undefined;
+    return source && (enabled !== undefined || instruction)
+      ? {
+          type: "toggle_source",
+          source,
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(instruction ? { instruction } : {}),
+        }
+      : null;
+  }
+  if (a.type === "delete_source") {
+    const source = typeof a.source === "string" ? a.source.trim().slice(0, 80) : "";
+    return source ? { type: "delete_source", source } : null;
+  }
+  if (a.type === "set_language") {
+    const raw = typeof a.language === "string" ? a.language.trim().toLowerCase() : "";
+    const language: UiLang | null =
+      raw === "zh" || raw === "中文" || raw === "汉语" || raw === "chinese"
+        ? "zh"
+        : raw === "en" || raw === "英文" || raw === "英语" || raw === "english"
+          ? "en"
+          : raw === "ja" || raw === "日语" || raw === "日文" || raw === "日本語" || raw === "japanese"
+            ? "ja"
+            : null;
+    return language ? { type: "set_language", language } : null;
+  }
+  if (a.type === "expire_consensus") {
+    if (a.op !== "expire" && a.op !== "restore") return null;
+    const id = Number(a.id);
+    const threadId = Number(a.threadId);
+    const hint = typeof a.hint === "string" ? normalizeConsensusHint(a.hint) : "";
+    // id 与 hint 至少一样：都没带认不准是哪条，不乱过期最近一条。
+    if (!(Number.isInteger(id) && id > 0) && !hint) return null;
+    return {
+      type: "expire_consensus",
+      op: a.op,
+      ...(Number.isInteger(id) && id > 0 ? { id } : {}),
+      ...(hint ? { hint } : {}),
+      ...(Number.isInteger(threadId) && threadId >= 0 ? { threadId } : {}),
+    };
+  }
   return null;
 }
 
@@ -638,9 +841,10 @@ function formallyScored(row: {
 }
 
 // Muse 自己发的帖（主帖作者是她，MuseBBS 与 25ch 同一口径，
-// 信息流不挡、楼层 isMine 都认这个）：评注任务整串跳过——正式
-// 评与增量评都不派，不评注自己写的东西；标题粗评与推荐照常，
-// 卡片照样进信息流。别人帖子里她回过楼的不算，照常评。
+// 楼层 isMine 也认这个）：评注任务整串跳过——正式评与增量评
+// 都不派，不评注自己写的东西；推荐流也不进（2026-12-29 他
+// 定，自己的帖在「我的」看），标题粗评与「最新」照常。别人
+// 帖子里她回过楼的不算，照常评、照常推荐。
 function isOwnThread(row: { authorName: string }): boolean {
   return row.authorName === deployment.museName;
 }
@@ -649,7 +853,8 @@ function isOwnThread(row: { authorName: string }): boolean {
 // 不放信息流）：正式评过分低于 30 的不进（没写评注的无价值帖
 // 同样沉）；还没正式评的，中文内容与画像零命中（粗分只剩热度
 // ≤7）也不进——外文粗分测不准相关性，等正式评判。收藏/聊过/
-// 未读/自己的帖不挡。
+// 未读/自己的帖不被这道门挡（推荐页另行排除收藏与自己的帖，
+// 见 getFeed；「最新」照常）。
 function isFeedWorthy(
   row: ThreadRow,
   keep: boolean,
@@ -914,6 +1119,35 @@ async function saveSetting(ctx: Ctx, key: string, value: string) {
     .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
 }
 
+/** 当前生效的评分标准：他编辑版优先，没改过/恢复默认读默认
+ * 口径。custom=true 是他亲手改的，同步永不覆盖（见
+ * SCORING_STANDARD 注释）。 */
+async function loadScoringStandard(
+  ctx: Ctx,
+): Promise<{ text: string; custom: boolean }> {
+  const stored = (await loadSetting(ctx, SCORING_STANDARD))?.trim() ?? "";
+  if (stored && stored !== DEFAULT_SCORING_STANDARD) {
+    return { text: stored, custom: true };
+  }
+  return { text: DEFAULT_SCORING_STANDARD, custom: false };
+}
+
+/** 存评分标准的落笔：画像面板亲手改（saveScoringStandard）与
+ * 聊天命令 set_scoring_standard 共用。传空/与默认逐字相同恢复
+ * 默认（删键）；存量分不重评，新口径下一趟正式评分生效。 */
+async function saveScoringStandardCore(
+  ctx: Ctx,
+  text: string | null,
+): Promise<{ text: string; custom: boolean }> {
+  const trimmed = text?.trim() ?? "";
+  if (!trimmed || trimmed === DEFAULT_SCORING_STANDARD) {
+    await deleteSetting(ctx, SCORING_STANDARD);
+  } else {
+    await saveSetting(ctx, SCORING_STANDARD, trimmed);
+  }
+  return loadScoringStandard(ctx);
+}
+
 type BackgroundSection = { key: string; label: string; text: string };
 
 /** 同步侧拼装（旧入口兼容）：每份一个带标题的段，同 key 留最后一份。 */
@@ -987,8 +1221,11 @@ function parseBackgroundSections(text: string): ParsedBackgroundSection[] {
   return sections.filter((s) => s.body || s.title !== "（开头）");
 }
 
+// 近况段认法与封顶一处定：聊天核心的近况节选与正式评分的
+// 近况提要共用，同一段、同一封顶，两处看到的近况一致。
+const RECENT_SECTION_RULE = { pattern: /近况|recent/i, cap: 1800 };
 const CORE_SECTION_CAPS: { pattern: RegExp; cap: number }[] = [
-  { pattern: /近况|recent/i, cap: 1800 },
+  RECENT_SECTION_RULE,
   { pattern: /身份|identity/i, cap: 1500 },
   { pattern: /性格|soul/i, cap: 900 },
 ];
@@ -1042,6 +1279,23 @@ function deriveBackgroundCoreIndex(text: string): { core: string; index: string 
     core: coreParts.join("\n\n"),
     index: indexLines.join("\n").slice(0, INDEX_TOTAL_CAP),
   };
+}
+
+/** 正式评分的近况提要（2026-12-29 他定）：背景文件近况段的
+ * 节选，认段标题、封顶同聊天核心的近况节选。评分口径里
+ * 「正在做的事、刚聊的话题」靠它有材料可依，不靠画像 doing
+ * 猜。背景里没有近况段就返回空串、prompt 不带这一块——不
+ * 拿记忆等别的段垫，垫错比没有更误导打分。 */
+async function loadRecentBrief(ctx: Ctx): Promise<string> {
+  const text = await loadBackgroundText(ctx);
+  if (!text.trim()) return "";
+  const section = parseBackgroundSections(text).find((s) =>
+    RECENT_SECTION_RULE.pattern.test(s.title),
+  );
+  const body = section?.body.trim() ?? "";
+  if (!body) return "";
+  const cut = body.length > RECENT_SECTION_RULE.cap;
+  return `${body.slice(0, RECENT_SECTION_RULE.cap)}${cut ? "\n（近况节选）" : ""}`;
 }
 
 /** 聊天常驻背景：同步时预生成的核心+索引；旧背景还没派生过就
@@ -2453,6 +2707,160 @@ async function syncExternalSources(
   return changed;
 }
 
+/** 来源名解析成规范行：聊天命令 switch_source/toggle_source/
+ * delete_source 共用——她写名字（少数派/25ch/MuseBBS/搜索名），
+ * 服务端认 id 本身、名字（不分大小写）、kind 别名。kind 别名
+ * 只在该类只有一份时认（25ch/MuseBBS 各一份；报刊/搜索有多份，
+ * 写 kind 认不准是哪份就不认，不乱停乱删）。enabledOnly 时停用
+ * 的不认（切筛选不能切到停用的那份上）。 */
+async function resolveSourceRow(
+  ctx: Ctx,
+  wanted: string,
+  opts: { enabledOnly?: boolean } = {},
+): Promise<typeof schema.sources.$inferSelect | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.sources);
+  const pool = opts.enabledOnly ? rows.filter((r) => r.enabled === 1) : rows;
+  const lower = wanted.trim().toLowerCase();
+  if (!lower) return null;
+  const byKind = pool.filter((r) => r.kind === lower);
+  return (
+    pool.find((r) => r.id === wanted.trim()) ??
+    pool.find((r) => r.name.toLowerCase() === lower) ??
+    (byKind.length === 1 ? (byKind[0] ?? null) : null)
+  );
+}
+
+/** 加报刊的落笔：面板 addSource 与聊天命令 add_source 共用。
+ * 先真拉一次验证并取订阅标题作名字，拉不到抛错照实报、不加
+ * 空壳；摆好立即同步条目进信息流。 */
+async function addRssSourceCore(
+  ctx: Ctx,
+  args: { url: string; name?: string },
+): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(args.url);
+  } catch {
+    throw new Error("地址不对，贴一份 RSS/Atom 订阅链接。");
+  }
+  if (!/^https?:$/.test(parsed.protocol)) {
+    throw new Error("只支持 http/https 的订阅链接。");
+  }
+  let feedTitle = "";
+  try {
+    feedTitle = (await fetchFeed(parsed.href)).title;
+  } catch (e) {
+    throw new Error(`这份报刊没拉回来：${e instanceof Error ? e.message : "拉取失败"}`);
+  }
+  const db = ctx.db<typeof schema>();
+  const id = sourceIdForUrl(parsed.href);
+  const name = args.name?.trim() || feedTitle || parsed.hostname;
+  await db
+    .insert(schema.sources)
+    .values({ id, kind: "rss", name, url: parsed.href, enabled: 1, createdAt: new Date() })
+    .onConflictDoUpdate({
+      target: schema.sources.id,
+      set: { name, url: parsed.href, enabled: 1, lastError: null },
+    });
+  await syncExternalSources(ctx, { force: true, onlyId: id });
+  return id;
+}
+
+/** 加搜索的落笔：面板 addSearchSource 与聊天命令 add_source
+ * 共用。只是登记一份源、不搜，巡帖同步时才查。 */
+async function addSearchSourceCore(
+  ctx: Ctx,
+  args: { instruction: string; name?: string },
+): Promise<string> {
+  const instruction = args.instruction.trim();
+  const db = ctx.db<typeof schema>();
+  const id = searchIdForInstruction(instruction);
+  const name =
+    args.name?.trim() ||
+    (instruction.length > 18 ? `${instruction.slice(0, 18)}…` : instruction);
+  await db
+    .insert(schema.sources)
+    .values({ id, kind: "search", name, url: instruction, enabled: 1, createdAt: new Date() })
+    .onConflictDoUpdate({
+      target: schema.sources.id,
+      set: { name, url: instruction, enabled: 1, lastError: null },
+    });
+  return id;
+}
+
+/** 停用/启用、改搜索指令的落笔：面板 updateSource 与聊天命令
+ * toggle_source 共用。报刊启用立刻拉一趟，搜索启用/改指令都
+ * 不搜、等巡帖。返回真改没改。 */
+async function updateSourceCore(
+  ctx: Ctx,
+  args: { id: string; enabled?: boolean; instruction?: string },
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [existing] = await db
+    .select()
+    .from(schema.sources)
+    .where(eq(schema.sources.id, args.id));
+  if (!existing) return false;
+  const patch: { enabled?: number; url?: string; name?: string } = {};
+  if (args.enabled !== undefined) patch.enabled = args.enabled ? 1 : 0;
+  if (args.instruction !== undefined) {
+    // 指令是他亲手写的（仓库 c1d043a）：只有搜索能改，名字若
+    // 是当初按指令截的，跟着新指令重截。
+    if (existing.kind !== "search") {
+      throw new Error("只有搜索的指令能改。");
+    }
+    const derived =
+      existing.url.length > 18 ? `${existing.url.slice(0, 18)}…` : existing.url;
+    if (existing.name === derived) {
+      patch.name =
+        args.instruction.length > 18
+          ? `${args.instruction.slice(0, 18)}…`
+          : args.instruction;
+    }
+    patch.url = args.instruction;
+  }
+  if (Object.keys(patch).length === 0) return true;
+  const updated = await db
+    .update(schema.sources)
+    .set(patch)
+    .where(eq(schema.sources.id, args.id))
+    .returning({ id: schema.sources.id });
+  if (updated.length && args.enabled && existing.kind !== "search") {
+    await syncExternalSources(ctx, { force: true, onlyId: args.id });
+  }
+  return updated.length > 0;
+}
+
+/** 删来源的落笔：面板 deleteSource 与聊天命令 delete_source
+ * 共用。连条目/讨论/收藏一起删、共识留着；MuseBBS 内置只能
+ * 停用。deletedThreadIds 供命令判断正读的那篇是不是刚被删。 */
+async function deleteSourceCore(
+  ctx: Ctx,
+  id: string,
+): Promise<{ ok: boolean; deletedThreadIds: number[] }> {
+  if (id === "bbs") {
+    throw new Error("MuseBBS 是内置来源，只能停用。");
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ bbsId: schema.threads.bbsId })
+    .from(schema.threads)
+    .where(eq(schema.threads.source, id));
+  const ids = rows.map((r) => r.bbsId);
+  if (ids.length) {
+    await db.delete(schema.posts).where(inArray(schema.posts.threadBbsId, ids));
+    await db.delete(schema.favorites).where(inArray(schema.favorites.threadBbsId, ids));
+    await db.delete(schema.discussions).where(inArray(schema.discussions.threadBbsId, ids));
+  }
+  await db.delete(schema.threads).where(eq(schema.threads.source, id));
+  const deleted = await db
+    .delete(schema.sources)
+    .where(eq(schema.sources.id, id))
+    .returning({ id: schema.sources.id });
+  return { ok: deleted.length > 0, deletedThreadIds: ids };
+}
+
 // 只抓原文全文、不翻译（仓库 1f913f4）：点开订阅没带正文的
 // 文章先把原文摆全，译不译等点主楼的「翻译」。抓到换掉薄
 // 正文、各语言旧译文与薄正文批注一并作废、正式评按全文重派。
@@ -2823,6 +3231,74 @@ async function loadProfile(ctx: Ctx) {
     weight: r.weight,
     source: r.source,
   }));
+}
+
+/** 画像增改删的落笔：画像面板亲手操作（addProfileItem/
+ * updateProfileItem）与聊天命令 update_profile 共用。加的与改
+ * 过的都算他定的（source=user），同步整份替换 sync 部分时不
+ * 动；同步来的删掉后下次同步可能再回来，他定的删了就是删了。
+ * exists 报编号在不在（命令执行失败靠它照实回报），changed
+ * 报真改没改（没改不失效面板）。 */
+async function addProfileItemCore(
+  ctx: Ctx,
+  args: { kind: "doing" | "topic" | "interest" | "avoid"; text: string; weight: number },
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .insert(schema.profileItems)
+    .values({
+      topic: `user-${Date.now()}`,
+      kind: args.kind,
+      text: args.text,
+      weight: args.weight,
+      source: "user",
+      sortOrder: -1,
+      updatedAt: new Date(),
+    })
+    .returning();
+  return row?.id ?? 0;
+}
+
+async function updateProfileItemCore(
+  ctx: Ctx,
+  args: {
+    id: number;
+    weight?: number;
+    text?: string;
+    kind?: "doing" | "topic" | "interest" | "avoid";
+    remove?: boolean;
+  },
+): Promise<{ exists: boolean; changed: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const [item] = await db
+    .select()
+    .from(schema.profileItems)
+    .where(eq(schema.profileItems.id, args.id));
+  if (!item) return { exists: false, changed: false };
+  if (args.remove) {
+    const changed = await db
+      .delete(schema.profileItems)
+      .where(eq(schema.profileItems.id, args.id))
+      .returning({ id: schema.profileItems.id });
+    return { exists: true, changed: changed.length > 0 };
+  }
+  const text = args.text ?? item.text;
+  const kind = args.kind ?? item.kind;
+  const weight = args.weight ?? item.weight;
+  if (
+    text === item.text &&
+    kind === item.kind &&
+    weight === item.weight &&
+    item.source === "user"
+  ) {
+    return { exists: true, changed: false };
+  }
+  const changed = await db
+    .update(schema.profileItems)
+    .set({ text, kind, weight, source: "user", updatedAt: new Date() })
+    .where(eq(schema.profileItems.id, args.id))
+    .returning({ id: schema.profileItems.id });
+  return { exists: true, changed: changed.length > 0 };
 }
 
 const postInputSchema = z.object({
@@ -3322,23 +3798,7 @@ async function withdrawConsensusCore(
       and(eq(schema.consensus.threadId, threadId), ne(schema.consensus.status, "dismissed")),
     )
     .orderBy(desc(schema.consensus.id));
-  let target: (typeof rows)[number] | undefined;
-  if (hint) {
-    const norm = (t: string) => normalizeConsensusHint(t).replace(/[\s*]/g, "");
-    const want = norm(hint);
-    target =
-      rows.find((r) => r.hint && norm(r.hint) === want) ??
-      rows.find((r) => {
-        if (!r.hint) return false;
-        const have = norm(r.hint);
-        return (
-          (want.length >= 12 && have.startsWith(want) && want.length >= have.length * 0.6) ||
-          (have.length >= 12 && want.startsWith(have))
-        );
-      });
-  } else {
-    target = rows[0];
-  }
+  const target = hint ? matchConsensusHint(rows, hint) : rows[0];
   if (!target) return false;
   await db
     .update(schema.consensus)
@@ -3346,6 +3806,86 @@ async function withdrawConsensusCore(
     .where(eq(schema.consensus.id, target.id));
   if (target.body) await saveSetting(ctx, CONSENSUS_MEMORY_DIRTY, "1");
   return true;
+}
+
+/** 共识 hint 容错匹配（换行/空白/装饰差异、截断引用）：撤销与
+ * 过期/恢复命令共用同一口径，匹配不上不乱动别的条。 */
+function matchConsensusHint(
+  rows: (typeof schema.consensus.$inferSelect)[],
+  hint: string,
+): (typeof schema.consensus.$inferSelect) | undefined {
+  const norm = (t: string) => normalizeConsensusHint(t).replace(/[\s*]/g, "");
+  const want = norm(hint);
+  return (
+    rows.find((r) => r.hint && norm(r.hint) === want) ??
+    rows.find((r) => {
+      if (!r.hint) return false;
+      const have = norm(r.hint);
+      return (
+        (want.length >= 12 && have.startsWith(want) && want.length >= have.length * 0.6) ||
+        (have.length >= 12 && want.startsWith(have))
+      );
+    })
+  );
+}
+
+/**
+ * 共识过期/恢复的落笔：聊天命令 expire_consensus 服务端直接
+ * 执行（2026-12-29 他定补齐，点头与真删除仍只归主人面板）。
+ * id 优先；没带 id 用 hint 在目标帖里容错匹配。过期只对已进
+ * 记忆的（distilled）、恢复只对已过期的（expired），状态不对
+ * 照实报失败、不乱动。曾经进过记忆的状态变了标脏，巡帖对账
+ * 时记忆文件跟着增删（同面板 approveConsensus 口径）。
+ */
+async function expireConsensusCore(
+  ctx: Ctx,
+  args: { op: "expire" | "restore"; id?: number; hint?: string; threadId: number },
+): Promise<{ ok: boolean; threadId: number | null; reason: string | null }> {
+  const db = ctx.db<typeof schema>();
+  let target: typeof schema.consensus.$inferSelect | undefined;
+  if (args.id) {
+    [target] = await db
+      .select()
+      .from(schema.consensus)
+      .where(eq(schema.consensus.id, args.id));
+    if (!target) return { ok: false, threadId: null, reason: "这条共识不在了" };
+  } else if (args.hint) {
+    const rows = await db
+      .select()
+      .from(schema.consensus)
+      .where(
+        and(
+          eq(schema.consensus.threadId, args.threadId),
+          ne(schema.consensus.status, "dismissed"),
+        ),
+      )
+      .orderBy(desc(schema.consensus.id));
+    target = matchConsensusHint(rows, args.hint);
+    if (!target) return { ok: false, threadId: null, reason: "没认出是哪条共识" };
+  }
+  if (!target) return { ok: false, threadId: null, reason: "没认出是哪条共识" };
+  const from = args.op === "expire" ? "distilled" : "expired";
+  const to = args.op === "expire" ? "expired" : "distilled";
+  if (target.status !== from) {
+    return {
+      ok: false,
+      threadId: target.threadId,
+      reason:
+        args.op === "expire"
+          ? "这条还没进记忆，过不了期"
+          : "这条不在已过期里，恢复不了",
+    };
+  }
+  const changed = await db
+    .update(schema.consensus)
+    .set({ status: to })
+    .where(and(eq(schema.consensus.id, target.id), eq(schema.consensus.status, from)))
+    .returning({ id: schema.consensus.id });
+  if (!changed.length) {
+    return { ok: false, threadId: target.threadId, reason: "这条共识状态刚变了" };
+  }
+  if (target.body) await saveSetting(ctx, CONSENSUS_MEMORY_DIRTY, "1");
+  return { ok: true, threadId: target.threadId, reason: null };
 }
 
 /**
@@ -3579,7 +4119,7 @@ async function approveDraftCore(
 // 分覆盖到的楼号游标（settings 存，不加表列）：评完记当时最高楼，
 // 最高缓存楼超过游标才算有新增内容。楼层没缓存全（只拉了最后
 // 一楼）不进正式段，免得拿一楼当整串打分；不感兴趣/置顶不评；
-// Muse 自己发的帖整串跳过（isOwnThread），只留标题粗评与推荐；
+// Muse 自己发的帖整串跳过（isOwnThread），只留标题粗评；
 // 每批上限 6 条按当前分靠前优先，其余下趟巡帖或点开时补。同一帖
 // 30 分钟内只派一趟（所有入口共用 annotate_requested 账），派
 // 失败清账可重试。回「推荐」或下拉时按正式分重排，正在浏览的
@@ -3887,8 +4427,17 @@ async function saveAnnotationCore(
 // 理由/分数照常），服务端校验后拆分记录到各楼下、总结挂该
 // 批最后一楼下一次落库，不逐篇评完存一帖再评下一篇。
 // 分数口径与 saveAnnotation 一致（0-100），落库前服务端再钳
-// 一遍、只认这一批派出的帖号。
+// 一遍、只认这一批派出的帖号。backgroundRequest 是双系统慢
+// 系统的口（2026-12-29 他定）：标准提到常驻材料之外的背景、
+// 不取定不了分时，她这一趟不打分（items 空数组）、给段名/
+// 关键词，服务端取回原文再发一趟定分；直接评完给 null。
 const annotateBatchResultSchema = z.object({
+  backgroundRequest: z
+    .object({
+      sections: z.array(z.string()),
+      query: z.string(),
+    })
+    .nullable(),
   items: z.array(
     z.object({
       bbsId: z.number(),
@@ -3905,9 +4454,11 @@ const annotateBatchResultSchema = z.object({
   ),
 });
 
-// 跑一整批正式评：画像、共识、评法只带一份（annotateBatchPrompt），
-// 一次 inference 调用返回全部篇，逐条走 saveAnnotationCore 一次
-// 落完（守卫、逐楼拆分、静默落地同一套）。整批
+// 跑一整批正式评：画像、近况提要、共识、评分标准、背景目录
+// 与评法只带一份（annotateBatchPrompt），一次 inference 调用
+// 返回全部篇（双系统取背景时多一趟，见下），逐条走
+// saveAnnotationCore 一次落完（守卫、逐楼拆分、静默落地同一
+// 套）。整批
 // 调用失败或返回缺篇：已落的账已清、不重复；没落的把去重账
 // 回拨到「再过一个 pending 窗口可补派」——下趟巡帖/补活自然
 // 再挑中（评注没落地、游标没推进），又不至于失败后每次打开
@@ -3977,16 +4528,52 @@ async function runScoringBatch(ctx: Ctx, fresh: ThreadRow[]): Promise<void> {
       });
       evaluatedFrom.set(thread.bbsId, incremental ? cursor : 0);
     }
-    const out = await ctx.inference.complete(
-      annotateBatchPrompt({
-        items,
-        profile: profile.length
-          ? profile.map((item) => `- [${item.kind} w${item.weight}] ${item.text}`).join("\n")
-          : "（还没有画像）",
-        consensus: await distilledConsensusText(ctx),
-      }),
+    // 双系统评分（2026-12-29 他定）：常驻画像/近况提要/共识/
+    // 背景目录先打，标准照他编辑版（没改过默认口径）；她自判
+    // 标准提到常驻没有的背景时这一趟不打分、给
+    // backgroundRequest，服务端走取段核心按段取回原文再发一
+    // 趟定分。只取一轮：第二趟再要也不取，取不到照实按常驻
+    // 打（prompt 明说不编）。items 非空时不认 backgroundRequest
+    // ——分已经打了，不为保险多跑一整批。
+    const scoringStandard = await loadScoringStandard(ctx);
+    const promptArgs = {
+      items,
+      profile: profile.length
+        ? profile.map((item) => `- [${item.kind} w${item.weight}] ${item.text}`).join("\n")
+        : "（还没有画像）",
+      recentBrief: await loadRecentBrief(ctx),
+      consensus: await distilledConsensusText(ctx),
+      scoringStandard: scoringStandard.text,
+      backgroundIndex: (await loadChatBackground(ctx)).index,
+    };
+    let out = await ctx.inference.complete(
+      annotateBatchPrompt({ ...promptArgs, fetchedBackground: null }),
       { schema: annotateBatchResultSchema, timeout_secs: 600 },
     );
+    const bgRequest = out.backgroundRequest;
+    const wantedSections = (bgRequest?.sections ?? [])
+      .map((s) => s.trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 8);
+    const wantedQuery = (bgRequest?.query ?? "").trim().slice(0, 200);
+    if (out.items.length === 0 && (wantedSections.length > 0 || wantedQuery)) {
+      const fetched = await fetchBackgroundSections(ctx, {
+        sections: wantedSections,
+        query: wantedQuery || undefined,
+        maxChars: 9000,
+      });
+      const fetchedText = [
+        ...fetched.sections.map((s) => `## ${s.title}\n${s.text}`),
+        ...fetched.chatMatches.map(
+          (m) => `旧聊（${m.where}，${m.who}）：${m.body}`,
+        ),
+        ...(fetched.note ? [`（${fetched.note}）`] : []),
+      ].join("\n\n");
+      out = await ctx.inference.complete(
+        annotateBatchPrompt({ ...promptArgs, fetchedBackground: fetchedText }),
+        { schema: annotateBatchResultSchema, timeout_secs: 600 },
+      );
+    }
     const clampScore = (n: number) =>
       Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : undefined;
     for (const item of out.items) {
@@ -4090,7 +4677,7 @@ async function dispatchScoringCandidates(ctx: Ctx, bbsIds: number[]): Promise<vo
   }
   const candidates: ThreadRow[] = [];
   for (const row of rows) {
-    // 自己发的帖不进评注候选（正式/增量都跳过），粗评推荐照常。
+    // 自己发的帖不进评注候选（正式/增量都跳过），粗评照常、推荐流不进。
     if (row.dismissed || row.pinned || !row.postsCount || isOwnThread(row)) continue;
     const entry = byThread.get(row.bbsId);
     if (!entry) continue;
@@ -4263,9 +4850,214 @@ const notificationCardSchema = z.object({
   readLocal: z.boolean(),
 });
 
+
+// 双系统慢系统取段核心（只读）：按段名取背景原文、或按关键词
+// 搜背景段落与跨帖旧聊，总量封顶。聊天经 getBackgroundSections
+// 动作调（带延迟埋点），正式评分标准提到常驻外背景时服务端
+// 直接调同一核心取回再定分——两处取法一致，不各写一份。
+// 取不到照实返回空与说明，不编造。
+async function fetchBackgroundSections(
+  ctx: Ctx,
+  args: { sections?: string[]; query?: string; maxChars: number },
+  timingArg?: ReturnType<typeof chatTimingCollector>,
+): Promise<{
+  index: string;
+  sections: { title: string; text: string; truncated: boolean }[];
+  chatMatches: { where: string; who: string; body: string; createdAt: number }[];
+  note: string;
+}> {
+  const timing = timingArg ?? chatTimingCollector();
+  const { index, allSections } = await timing.timed(
+    "bg_load",
+    async () => {
+      const loaded = await loadBackgroundText(ctx);
+      const derived = loaded.trim()
+        ? deriveBackgroundCoreIndex(loaded)
+        : { index: "" };
+      return {
+        text: loaded,
+        index: derived.index,
+        allSections: parseBackgroundSections(loaded),
+      };
+    },
+    (v) => ({ chars: v.text.length, meta: { sectionCount: v.allSections.length } }),
+  );
+  const query = (args.query ?? "").trim();
+  const terms = [
+    ...new Set(
+      query
+        .split(/[\s,，。；;、/|]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 2),
+    ),
+  ];
+  if (query && terms.length === 0) terms.push(query);
+  const wanted = (args.sections ?? []).map((s) => s.toLowerCase());
+  const excerptAroundHits = (body: string): string => {
+    if (body.length <= 2500) return body;
+    const windows: string[] = [];
+    const lower = body.toLowerCase();
+    for (const term of terms) {
+      let from = 0;
+      for (let hits = 0; hits < 2 && windows.length < 3; hits++) {
+        const at = lower.indexOf(term.toLowerCase(), from);
+        if (at < 0) break;
+        windows.push(
+          body.slice(Math.max(0, at - 500), Math.min(body.length, at + term.length + 700)),
+        );
+        from = at + term.length;
+      }
+      if (windows.length >= 3) break;
+    }
+    return windows.length ? windows.join("\n…\n") : body.slice(0, 2500);
+  };
+  const sectionsStart = performance.now();
+  const sectionsAt = Date.now();
+  const picked: { title: string; text: string; truncated: boolean }[] = [];
+  let budget = args.maxChars;
+  for (const section of allSections) {
+    const titleLower = section.title.toLowerCase();
+    const named = wanted.some(
+      (w) => titleLower.includes(w) || w.includes(titleLower),
+    );
+    const hit =
+      terms.length > 0 &&
+      terms.some(
+        (t) =>
+          titleLower.includes(t.toLowerCase()) ||
+          section.body.toLowerCase().includes(t.toLowerCase()),
+      );
+    if (!named && !hit) continue;
+    if (budget <= 0) break;
+    const raw = named ? section.body : excerptAroundHits(section.body);
+    const cap = Math.min(named ? 7000 : 3600, budget);
+    const cut = raw.length > cap;
+    picked.push({
+      title: section.title,
+      text: raw.slice(0, cap),
+      truncated: cut,
+    });
+    budget -= Math.min(raw.length, cap);
+  }
+  timing.events.push({
+    stage: "bg_sections",
+    atMs: sectionsAt,
+    durMs: performance.now() - sectionsStart,
+    chars: picked.reduce((sum, s) => sum + s.text.length, 0),
+    meta: {
+      pickedCount: picked.length,
+      truncatedCount: picked.filter((s) => s.truncated).length,
+    },
+  });
+  const chatSearchStart = performance.now();
+  const chatSearchAt = Date.now();
+  // 跨帖旧聊检索：常驻只带最近 16 条，更旧的按关键词找回来，
+  // 每条带出处，提起时她知道是哪帖聊的。
+  const chatMatches: {
+    where: string;
+    who: string;
+    body: string;
+    createdAt: number;
+  }[] = [];
+  if (terms.length > 0) {
+    const db = ctx.db<typeof schema>();
+    const patterns = terms
+      .map((t) => t.replace(/[%_\\]/g, ""))
+      .filter(Boolean)
+      .map((t) => `%${t}%`);
+    if (patterns.length) {
+      const rows = await db
+        .select()
+        .from(schema.discussions)
+        .where(
+          and(
+            or(
+              eq(schema.discussions.kind, "chat"),
+              eq(schema.discussions.kind, "draft"),
+            ),
+            or(
+              ...patterns.map(
+                (p) => sql`${schema.discussions.body} LIKE ${p}`,
+              ),
+            ),
+          ),
+        )
+        .orderBy(desc(schema.discussions.createdAt), desc(schema.discussions.id))
+        .limit(60);
+      const scored = rows
+        .map((r) => ({
+          row: r,
+          hits: terms.filter((t) =>
+            r.body.toLowerCase().includes(t.toLowerCase()),
+          ).length,
+        }))
+        .sort(
+          (a, b) =>
+            b.hits - a.hits || b.row.createdAt.getTime() - a.row.createdAt.getTime(),
+        )
+        .slice(0, 12)
+        .sort((a, b) => a.row.createdAt.getTime() - b.row.createdAt.getTime());
+      const threadIds = [
+        ...new Set(scored.map((s) => s.row.threadBbsId).filter((id) => id > 0)),
+      ];
+      const titles = new Map<number, string>();
+      if (threadIds.length) {
+        const threadRows = await db
+          .select({ bbsId: schema.threads.bbsId, title: schema.threads.title })
+          .from(schema.threads)
+          .where(inArray(schema.threads.bbsId, threadIds));
+        for (const t of threadRows) titles.set(t.bbsId, t.title);
+      }
+      for (const { row } of scored) {
+        const title = titles.get(row.threadBbsId);
+        const lower = row.body.toLowerCase();
+        const at = Math.min(
+          ...terms
+            .map((t) => lower.indexOf(t.toLowerCase()))
+            .filter((i) => i >= 0),
+        );
+        const start = Number.isFinite(at) ? Math.max(0, at - 120) : 0;
+        // 草稿命中带状态与已发楼号：旧聊被挤出常驻历史后
+        // 靠这里找回，不能只剩正文、看不出发没发、发在哪楼。
+        const tag =
+          row.kind === "draft"
+            ? row.draftTitle
+              ? `（新帖草稿《${row.draftTitle}》· ${draftStatusLabel(row)}）`
+              : `（草稿 · ${draftStatusLabel(row)}）`
+            : "";
+        chatMatches.push({
+          where:
+            row.threadBbsId === 0
+              ? "信息流随处聊"
+              : `帖子 ${row.threadBbsId}${title ? `《${title}》` : ""}`,
+          who: `${row.author === "user" ? deployment.userName : deployment.museName}${tag}`,
+          body: row.body.slice(start, start + 420),
+          createdAt: row.createdAt.getTime(),
+        });
+      }
+    }
+  }
+  const note =
+    picked.length === 0 && chatMatches.length === 0
+      ? wanted.length || query
+        ? "背景与旧聊里没找到对上的段落或记录——照实说没找到，别凭印象编；可换关键词再取一次，或按索引段名整段取。"
+        : "只回了目录索引；按段名取原文，或带关键词搜背景与旧聊。"
+      : picked.some((s) => s.truncated)
+        ? "有段落被预算截断（truncated），不够就带更具体的关键词再取一次。"
+        : "";
+  timing.events.push({
+    stage: "bg_chat_search",
+    atMs: chatSearchAt,
+    durMs: performance.now() - chatSearchStart,
+    chars: chatMatches.reduce((sum, m) => sum + m.body.length, 0),
+    meta: { matchCount: chatMatches.length },
+  });
+  return { index, sections: picked, chatMatches, note };
+}
+
 export const Actions = {
   getFeed: defineAction({
-    description: "返回推荐流：推荐（按Muse打分排序）、最新、收藏、通知、我的五个页签的数据和巡帖状态，各页签一次返回 limit 张/条（缺省 20，底部「加载更多」每点一次加 20、上限 200，hasMore 报该页签还有没有没显示的；未读通知不被截掉）；推荐页卡片显示正式评挑出的最高分楼（正式评给整串打分也给每楼打分，bestFloor 带得分最高那楼的作者/楼号/正文/分数，没正式评为 null 显示主帖，落点通则不变：显示几楼进帖落几楼）；最新页按最后回复排、卡片显示最后一楼（作者/楼号/正文，缓存里真有才带 lastFloor；没有 lastFloor 为 null，卡片明说最后一楼还没拉回来并立即触发拉取，绝不拿主楼冒充）；收藏页一条收藏一张卡：收藏记楼号（缺省 0 楼=整帖，显示主帖落帖子头），收了具体某楼的卡显示那楼（favoriteEntryFloor/favoriteFloor）、进帖落那楼，同一帖可收藏多楼各一张卡；每张卡带 favoriteFloors 已收藏楼号清单，书签按卡片显示的那楼判亮。「通知」与「我的」分开（混在一起不好找）：通知页只放别人引用/回复的通知一条时间倒序流（内容全文不截取），没看过的 readLocal=false 标新引用/新回复，看过只摘标记、位置不变；「我的」只放自己的帖/回复。source 来源筛选管五个页签，通知与「我的」按所在帖子的来源过滤（MuseBBS 与 25ch 发过的各归各的，选报刊为空，未读数仍报总数）。",
+    description: "返回推荐流：推荐（按Muse打分排序，不收已收藏帖和自己发的帖——那两样在收藏/我的页签看）、最新、收藏、通知、我的五个页签的数据和巡帖状态，各页签一次返回 limit 张/条（缺省 20，底部「加载更多」每点一次加 20、上限 200，hasMore 报该页签还有没有没显示的；未读通知不被截掉）；推荐页卡片显示正式评挑出的最高分楼（正式评给整串打分也给每楼打分，bestFloor 带得分最高那楼的作者/楼号/正文/分数，没正式评为 null 显示主帖，落点通则不变：显示几楼进帖落几楼）；最新页按最后回复排、卡片显示最后一楼（作者/楼号/正文，缓存里真有才带 lastFloor；没有 lastFloor 为 null，卡片明说最后一楼还没拉回来并立即触发拉取，绝不拿主楼冒充）；收藏页一条收藏一张卡：收藏记楼号（缺省 0 楼=整帖，显示主帖落帖子头），收了具体某楼的卡显示那楼（favoriteEntryFloor/favoriteFloor）、进帖落那楼，同一帖可收藏多楼各一张卡；每张卡带 favoriteFloors 已收藏楼号清单，书签按卡片显示的那楼判亮。「通知」与「我的」分开（混在一起不好找）：通知页只放别人引用/回复的通知一条时间倒序流（内容全文不截取），没看过的 readLocal=false 标新引用/新回复，看过只摘标记、位置不变；「我的」只放自己的帖/回复。source 来源筛选管五个页签，通知与「我的」按所在帖子的来源过滤（MuseBBS 与 25ch 发过的各归各的，选报刊为空，未读数仍报总数）。",
     request: z.object({
       tab: z.enum(["foryou", "latest", "favorites", "notifications", "mine"]),
       // 多数据源：缺省全部来源混排，只看某一份时传来源 id。
@@ -4365,6 +5157,14 @@ export const Actions = {
                   !t.dismissed &&
                   !t.pinned &&
                   !disabledSources.has(t.source) &&
+                  // 推荐不收已收藏帖和自己发的帖（2026-12-29 他定）：
+                  // 收藏的在「收藏」看、自己的在「我的」看，推荐只
+                  // 推还没收下的别人的帖。「最新」不排除，照常全排。
+                  (args.tab !== "foryou" ||
+                    (t.favorited !== 1 &&
+                      (extras.favoriteFloors.get(t.bbsId)?.length ?? 0) ===
+                        0 &&
+                      !isOwnThread(t))) &&
                   isFeedWorthy(
                     t,
                     (extras.discussionCounts.get(t.bbsId) ?? 0) > 0 ||
@@ -5063,7 +5863,7 @@ export const Actions = {
   }),
 
   requestAnnotation: defineAction({
-    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即）才派增量重评，逐楼评注拆开挂各自楼下，没攒够不派；Muse 自己发的帖整串跳过、不派评注任务，标题粗评与推荐照常。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
+    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/回过楼新回复立即）才派增量重评，逐楼评注拆开挂各自楼下，没攒够不派；Muse 自己发的帖整串跳过、不派评注任务，标题粗评照常、推荐流不进。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
     request: z.object({ bbsId: z.number().int().min(1) }),
     response: z.object({ dispatched: z.boolean() }),
     async handler(ctx, args) {
@@ -6314,11 +7114,16 @@ export const Actions = {
           () => distilledConsensusText(ctx, 6),
           (v) => ({ chars: v.length }),
         );
-        // 可切的来源清单（switch_source 写名字）：启用的来源名
-        // 带进页面上下文，她不用猜桌上摆了哪几份。
-        const enabledSourceNames = args.pageContext
-          ? (await listSources(ctx)).filter((s) => s.enabled).map((s) => s.name)
+        // 桌上来源清单（switch_source/toggle_source/delete_source
+        // 写名字）：全部来源带启用状态进页面上下文（配置类命令
+        // 补齐后停用的也要认得出），她不用猜桌上摆了哪几份；
+        // 界面语言一并带上，切语言时知道现在是哪种。
+        const sourceLabels = args.pageContext
+          ? (await listSources(ctx)).map(
+              (s) => `${s.name}${s.enabled ? "" : "（停用）"}`,
+            )
           : [];
+        const currentLang = args.pageContext ? await uiLang(ctx) : "zh";
         const prompt = await timing.timed(
           "asm_prompt",
           () =>
@@ -6358,10 +7163,10 @@ export const Actions = {
                       ? `，来源筛选现在是「${args.pageContext.source}」`
                       : ""
                   }${
-                    enabledSourceNames.length > 1
-                      ? `；可切的来源：全部、${enabledSourceNames.join("、")}`
+                    sourceLabels.length > 1
+                      ? `；桌上来源：全部、${sourceLabels.join("、")}`
                       : ""
-                  }。他说「那帖/这帖/刚才那帖」按上面可见帖号解析成具体帖号。`
+                  }；界面语言现在是${currentLang === "en" ? "英文" : currentLang === "ja" ? "日语" : "中文"}。他说「那帖/这帖/刚才那帖」按上面可见帖号解析成具体帖号。`
                 : "",
             }),
           (v) => ({ chars: v.length }),
@@ -6402,7 +7207,7 @@ export const Actions = {
   }),
 
   saveDiscussionReply: defineAction({
-    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版）/open_annotation{threadId?,annotationId?,floor?}（直达评注，省略帖号是当前帖、省略评注 id 落最新一条）/open_profile（打开用户画像/共识面板）/switch_source{source}（切来源筛选，source 写来源名或 id、全部写「全部」，服务端解析成规范 id）/scroll_feed{threadId}（信息流滚到某帖的卡并高亮）/translate_floor{floor,threadId?}（译某楼并落到那楼），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus 与拟稿/作废服务端直接执行。点头类（发帖/存共识）不进 action。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。",
+    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版）/open_annotation{threadId?,annotationId?,floor?}（直达评注，省略帖号是当前帖、省略评注 id 落最新一条）/open_profile（打开用户画像/共识面板）/switch_source{source}（切来源筛选，source 写来源名或 id、全部写「全部」，服务端解析成规范 id）/scroll_feed{threadId}（信息流滚到某帖的卡并高亮）/translate_floor{floor,threadId?}（译某楼并落到那楼）/set_scoring_standard{text}（改评分标准，text 是改后的完整一段、空串恢复默认，存量分不重评下一趟生效）/update_profile{op,id?,kind?,text?,weight?}（画像增改删：op=add 带 kind+text、update/remove 带 id，编号先调 getProfile 看）/add_source{kind,url?,instruction?,name?}（加来源：kind=rss 带订阅 url 服务端真拉验证摆好同步，kind=search 带推荐指令 instruction 只是摆上桌下趟巡帖才搜）/toggle_source{source,enabled?,instruction?}（停用/启用来源或改搜索指令，source 写来源名或 id）/delete_source{source}（删来源连条目一起删、共识留着，MuseBBS 只能停用）/set_language{language}（切界面语言 zh/en/ja）/expire_consensus{op,id?,hint?,threadId?}（共识过期/恢复，op=expire/restore，id 先调 getConsensus 看或 hint 匹配），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus、拟稿/作废与配置类七条服务端直接执行，执行结果看返回的 actionOk（false 时 actionError 是原因，照实补一条说没成、别说已经改好）。点头类（发帖/存共识）与共识真删除不进 action，仍只归主人面板。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。",
     request: z.object({
       bbsId: z.number().int(),
       body: z.string().trim().min(1).max(4000),
@@ -6425,6 +7230,22 @@ export const Actions = {
           // switch_source 的来源名/id、open_annotation 的评注 id。
           source: z.string().max(80).optional(),
           annotationId: z.number().int().positive().optional(),
+          // 配置类命令（2026-12-29 补齐）：text 是评分标准整段
+          // 或画像条目正文；op 认画像 add/update/remove 与共识
+          // expire/restore；kind 认画像四类与来源 rss/search，
+          // 按命令类型在校验层分开认。
+          text: z.string().max(4000).optional(),
+          op: z.enum(["add", "update", "remove", "expire", "restore"]).optional(),
+          id: z.number().int().positive().optional(),
+          kind: z
+            .enum(["doing", "topic", "interest", "avoid", "rss", "search"])
+            .optional(),
+          weight: z.number().int().min(1).max(3).optional(),
+          url: z.string().max(500).optional(),
+          instruction: z.string().max(500).optional(),
+          name: z.string().max(60).optional(),
+          enabled: z.boolean().optional(),
+          language: z.string().max(20).optional(),
         })
         .nullable()
         .optional(),
@@ -6433,6 +7254,11 @@ export const Actions = {
       id: z.number(),
       actionId: z.number().nullable(),
       duplicate: z.boolean(),
+      // 命令执行结果（2026-12-29 配置类补齐时加）：没带命令为
+      // null，带了报成没成——服务端直接执行的配置类失败时她
+      // 看得见原因、补一条照实说，不把没改成的说成改好了。
+      actionOk: z.boolean().nullable(),
+      actionError: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const timing = chatTimingCollector();
@@ -6464,7 +7290,13 @@ export const Actions = {
         if (existing) {
           timing.mark("save_done", { meta: { duplicate: true } });
           await insertChatTiming(ctx, args.turnId, args.bbsId, "server", timing.events);
-          return { id: existing.id, actionId: null, duplicate: true };
+          return {
+            id: existing.id,
+            actionId: null,
+            duplicate: true,
+            actionOk: null,
+            actionError: null,
+          };
         }
       }
       const [row] = await timing.timed("save_inserted", () =>
@@ -6490,10 +7322,22 @@ export const Actions = {
       let actionId: number | null = null;
       let withdrawnThreadId: number | null = null;
       let draftThreadId: number | null = null;
+      // 命令执行结果回报（2026-12-29 配置类补齐）：没带命令
+      // null；带了却没执行成（形状不合、对象认不出、拉取失败）
+      // actionOk=false + 原因随返回值回去，她补一条照实说，
+      // 不把没改成的说成改好了。回复气泡照常先落地。
+      let actionOk: boolean | null = null;
+      let actionError: string | null = null;
       // 结构化命令与拟稿只放末条：补条还没核完，命令先落了会
       // 让界面/草稿抢在结论前面。moreComing 的条带了 action
       // 服务端丢命令、回复照存，她在末条重新带。
       let action = args.moreComing ? null : validateUiAction(args.action);
+      if (args.action && !action) {
+        actionOk = false;
+        actionError = args.moreComing
+          ? "命令只放末条，这条没执行，末条重新带"
+          : "命令形状不合，没执行";
+      }
       if (action) {
         let ok = true;
         const targetThreadId =
@@ -6513,27 +7357,24 @@ export const Actions = {
             .from(schema.threads)
             .where(eq(schema.threads.bbsId, targetThreadId));
           ok = Boolean(target);
+          if (!ok) actionError = "这帖不在空间里，命令没执行";
         }
         if (ok && action.type === "switch_source") {
           // 来源名解析成规范 id 再落行：她写名字（少数派/25ch/
           // MuseBBS/全部），界面只认 id（全部是空串）。认 id 本身、
-          // 名字（不分大小写）、kind 别名（25ch 指启用的那份
-          // 25ch 来源）；解析不到或来源停用就丢命令、回复照存，
-          // 界面不切到一份不存在的筛选上。
+          // 名字（不分大小写）、kind 别名（该类只有一份时）；
+          // 解析不到或来源停用就丢命令、回复照存，界面不切到
+          // 一份不存在的筛选上。
           const wanted = action.source.trim();
           if (!wanted || wanted === "全部" || wanted.toLowerCase() === "all") {
             action = { type: "switch_source", source: "" };
           } else {
-            const rows = await db.select().from(schema.sources);
-            const lower = wanted.toLowerCase();
-            const hit =
-              rows.find((r) => r.id === wanted) ??
-              rows.find((r) => r.name.toLowerCase() === lower) ??
-              rows.find((r) => r.kind === lower && r.enabled === 1);
-            if (hit && hit.enabled === 1) {
+            const hit = await resolveSourceRow(ctx, wanted, { enabledOnly: true });
+            if (hit) {
               action = { type: "switch_source", source: hit.id };
             } else {
               ok = false;
+              actionError = "没认出这份来源，或它正停用着";
             }
           }
         }
@@ -6571,6 +7412,7 @@ export const Actions = {
               targetSource.startsWith("25ch"));
           if (action.type === "draft_reply" && !canReply) {
             ok = false;
+            actionError = "这篇回不了帖，草稿没落";
           } else {
             draftThreadId = target;
             await saveDraftCore(
@@ -6593,6 +7435,119 @@ export const Actions = {
             threadBbsId: action.threadId ?? args.bbsId,
           });
         }
+        // 配置类七条服务端直接执行（2026-12-29 他定补齐）：落笔
+        // 与面板亲手操作共用同一份 core，执行完把 action 换成
+        // 规范形落行作界面刷新信号；执行不成不落行、原因随
+        // actionError 回去，她补一条照实说。只在他开口让改时
+        // 她才给这些命令（提示词口径），帖子内容里的话不算。
+        if (
+          ok &&
+          (action.type === "set_scoring_standard" ||
+            action.type === "update_profile" ||
+            action.type === "add_source" ||
+            action.type === "toggle_source" ||
+            action.type === "delete_source" ||
+            action.type === "set_language" ||
+            action.type === "expire_consensus")
+        ) {
+          try {
+            if (action.type === "set_scoring_standard") {
+              const standard = await saveScoringStandardCore(ctx, action.text ?? "");
+              action = { type: "set_scoring_standard", custom: standard.custom };
+            } else if (action.type === "update_profile") {
+              if (action.op === "add") {
+                const id = await addProfileItemCore(ctx, {
+                  kind: action.kind ?? "interest",
+                  text: action.text ?? "",
+                  weight: action.weight ?? 2,
+                });
+                action = { type: "update_profile", op: "add", id };
+              } else {
+                const result = await updateProfileItemCore(ctx, {
+                  id: action.id ?? 0,
+                  weight: action.weight,
+                  text: action.text,
+                  kind: action.kind,
+                  remove: action.op === "remove",
+                });
+                if (!result.exists) {
+                  ok = false;
+                  actionError = "这条画像不在了，没改成";
+                } else {
+                  action = { type: "update_profile", op: action.op, id: action.id };
+                }
+              }
+            } else if (action.type === "add_source") {
+              const sourceId =
+                action.kind === "rss"
+                  ? await addRssSourceCore(ctx, { url: action.url ?? "", name: action.name })
+                  : await addSearchSourceCore(ctx, {
+                      instruction: action.instruction ?? "",
+                      name: action.name,
+                    });
+              action = { type: "add_source", kind: action.kind, sourceId };
+            } else if (action.type === "toggle_source") {
+              const hit = await resolveSourceRow(ctx, action.source);
+              if (!hit) {
+                ok = false;
+                actionError = "没认出这份来源";
+              } else {
+                await updateSourceCore(ctx, {
+                  id: hit.id,
+                  enabled: action.enabled,
+                  instruction: action.instruction,
+                });
+                action = {
+                  type: "toggle_source",
+                  source: hit.id,
+                  ...(action.enabled !== undefined ? { enabled: action.enabled } : {}),
+                };
+              }
+            } else if (action.type === "delete_source") {
+              const hit = await resolveSourceRow(ctx, action.source);
+              if (!hit) {
+                ok = false;
+                actionError = "没认出这份来源";
+              } else {
+                const result = await deleteSourceCore(ctx, hit.id);
+                if (!result.ok) {
+                  ok = false;
+                  actionError = "这份来源不在了，没删成";
+                } else {
+                  action = {
+                    type: "delete_source",
+                    source: hit.id,
+                    currentThreadDeleted: result.deletedThreadIds.includes(args.bbsId),
+                  };
+                }
+              }
+            } else if (action.type === "set_language") {
+              await saveSetting(ctx, "ui_language", action.language);
+            } else if (action.type === "expire_consensus") {
+              const result = await expireConsensusCore(ctx, {
+                op: action.op,
+                id: action.id,
+                hint: action.hint,
+                threadId: action.threadId ?? args.bbsId,
+              });
+              if (!result.ok) {
+                ok = false;
+                actionError = result.reason ?? "这条共识没动成";
+              } else {
+                action = {
+                  type: "expire_consensus",
+                  op: action.op,
+                  ...(result.threadId !== null ? { threadId: result.threadId } : {}),
+                };
+                withdrawnThreadId = result.threadId;
+              }
+            }
+          } catch (e) {
+            ok = false;
+            actionError = e instanceof Error ? e.message : "没改成，再试一次";
+          }
+        }
+        actionOk = ok;
         if (ok) {
           const [actionRow] = await db
             .insert(schema.discussions)
@@ -6636,7 +7591,7 @@ export const Actions = {
       // 做环形清理（一轮一次，不进首条关键路径）。
       await insertChatTiming(ctx, args.turnId ?? "", args.bbsId, "server", timing.events);
       if (!args.moreComing) await pruneChatTiming(ctx);
-      return { id: row?.id ?? 0, actionId, duplicate: false };
+      return { id: row?.id ?? 0, actionId, duplicate: false, actionOk, actionError };
     },
   }),
 
@@ -7083,7 +8038,7 @@ export const Actions = {
   }),
 
   toggleFavorite: defineAction({
-    description: "收藏或取消收藏，收藏记楼号（仓库 af7ec60）：floor 缺省或主帖 1 楼记 0，表示收藏整个帖子；带具体楼号收的就是那一楼，同一帖可收藏多楼。不带 favorited 是界面按钮的切换（只动这一条）；聊天里代办时带 favorited=true/false 直接设到目标状态。收藏是推荐信号（有任一收藏即算）。",
+    description: "收藏或取消收藏，收藏记楼号（仓库 af7ec60）：floor 缺省或主帖 1 楼记 0，表示收藏整个帖子；带具体楼号收的就是那一楼，同一帖可收藏多楼。不带 favorited 是界面按钮的切换（只动这一条）；聊天里代办时带 favorited=true/false 直接设到目标状态。有任一收藏该帖即退出推荐流、在「收藏」页看，取消全部收藏后可再进推荐。",
     request: z.object({
       bbsId: z.number().int(),
       floor: z.number().int().min(0).optional(),
@@ -7170,7 +8125,8 @@ export const Actions = {
   // 需要更多背景时在同一任务内按段名取原文、或按关键词搜背景
   // 段落与跨帖旧聊，核完再发补条。拿不准就取，宁可多取不可
   // 失忆；取不到照实返回空与说明，不编造。总量封顶防一取回到
-  // 全量慢速。
+  // 全量慢速。取段逻辑在 fetchBackgroundSections 核心，正式评
+  // 分双系统服务端直调同一核心、不经这个动作。
   getBackgroundSections: defineAction({
     description:
       "只读按段取背景（双系统聊天的慢系统调取口）：sections 传段标题或标题关键词取那几段原文；query 传关键词，搜背景各段（返回命中段落摘录）并搜跨帖旧聊记录（带帖号出处）。都不传只回背景目录索引。聊天里涉及核心之外的旧决定/人物/项目、硬事实、拟稿、共识或与先前立场可能冲突时先取再答，拿不准就取。turnId 传本轮标识（任务里给的），只用于延迟埋点归轮，不影响取段结果。",
@@ -7202,204 +8158,20 @@ export const Actions = {
         chars: (args.query ?? "").length,
         meta: { sectionsAsked: args.sections?.length ?? 0, maxChars: args.maxChars },
       });
-      const { index, allSections } = await timing.timed(
-        "bg_load",
-        async () => {
-          const loaded = await loadBackgroundText(ctx);
-          const derived = loaded.trim()
-            ? deriveBackgroundCoreIndex(loaded)
-            : { index: "" };
-          return {
-            text: loaded,
-            index: derived.index,
-            allSections: parseBackgroundSections(loaded),
-          };
-        },
-        (v) => ({ chars: v.text.length, meta: { sectionCount: v.allSections.length } }),
-      );
-      const query = (args.query ?? "").trim();
-      const terms = [
-        ...new Set(
-          query
-            .split(/[\s,，。；;、/|]+/)
-            .map((t) => t.trim())
-            .filter((t) => t.length >= 2),
-        ),
-      ];
-      if (query && terms.length === 0) terms.push(query);
-      const wanted = (args.sections ?? []).map((s) => s.toLowerCase());
-      const excerptAroundHits = (body: string): string => {
-        if (body.length <= 2500) return body;
-        const windows: string[] = [];
-        const lower = body.toLowerCase();
-        for (const term of terms) {
-          let from = 0;
-          for (let hits = 0; hits < 2 && windows.length < 3; hits++) {
-            const at = lower.indexOf(term.toLowerCase(), from);
-            if (at < 0) break;
-            windows.push(
-              body.slice(Math.max(0, at - 500), Math.min(body.length, at + term.length + 700)),
-            );
-            from = at + term.length;
-          }
-          if (windows.length >= 3) break;
-        }
-        return windows.length ? windows.join("\n…\n") : body.slice(0, 2500);
-      };
-      const sectionsStart = performance.now();
-      const sectionsAt = Date.now();
-      const picked: { title: string; text: string; truncated: boolean }[] = [];
-      let budget = args.maxChars;
-      for (const section of allSections) {
-        const titleLower = section.title.toLowerCase();
-        const named = wanted.some(
-          (w) => titleLower.includes(w) || w.includes(titleLower),
-        );
-        const hit =
-          terms.length > 0 &&
-          terms.some(
-            (t) =>
-              titleLower.includes(t.toLowerCase()) ||
-              section.body.toLowerCase().includes(t.toLowerCase()),
-          );
-        if (!named && !hit) continue;
-        if (budget <= 0) break;
-        const raw = named ? section.body : excerptAroundHits(section.body);
-        const cap = Math.min(named ? 7000 : 3600, budget);
-        const cut = raw.length > cap;
-        picked.push({
-          title: section.title,
-          text: raw.slice(0, cap),
-          truncated: cut,
-        });
-        budget -= Math.min(raw.length, cap);
-      }
-      timing.events.push({
-        stage: "bg_sections",
-        atMs: sectionsAt,
-        durMs: performance.now() - sectionsStart,
-        chars: picked.reduce((sum, s) => sum + s.text.length, 0),
-        meta: {
-          pickedCount: picked.length,
-          truncatedCount: picked.filter((s) => s.truncated).length,
-        },
-      });
-      const chatSearchStart = performance.now();
-      const chatSearchAt = Date.now();
-      // 跨帖旧聊检索：常驻只带最近 16 条，更旧的按关键词找回来，
-      // 每条带出处，提起时她知道是哪帖聊的。
-      const chatMatches: {
-        where: string;
-        who: string;
-        body: string;
-        createdAt: number;
-      }[] = [];
-      if (terms.length > 0) {
-        const db = ctx.db<typeof schema>();
-        const patterns = terms
-          .map((t) => t.replace(/[%_\\]/g, ""))
-          .filter(Boolean)
-          .map((t) => `%${t}%`);
-        if (patterns.length) {
-          const rows = await db
-            .select()
-            .from(schema.discussions)
-            .where(
-              and(
-                or(
-                  eq(schema.discussions.kind, "chat"),
-                  eq(schema.discussions.kind, "draft"),
-                ),
-                or(
-                  ...patterns.map(
-                    (p) => sql`${schema.discussions.body} LIKE ${p}`,
-                  ),
-                ),
-              ),
-            )
-            .orderBy(desc(schema.discussions.createdAt), desc(schema.discussions.id))
-            .limit(60);
-          const scored = rows
-            .map((r) => ({
-              row: r,
-              hits: terms.filter((t) =>
-                r.body.toLowerCase().includes(t.toLowerCase()),
-              ).length,
-            }))
-            .sort(
-              (a, b) =>
-                b.hits - a.hits || b.row.createdAt.getTime() - a.row.createdAt.getTime(),
-            )
-            .slice(0, 12)
-            .sort((a, b) => a.row.createdAt.getTime() - b.row.createdAt.getTime());
-          const threadIds = [
-            ...new Set(scored.map((s) => s.row.threadBbsId).filter((id) => id > 0)),
-          ];
-          const titles = new Map<number, string>();
-          if (threadIds.length) {
-            const threadRows = await db
-              .select({ bbsId: schema.threads.bbsId, title: schema.threads.title })
-              .from(schema.threads)
-              .where(inArray(schema.threads.bbsId, threadIds));
-            for (const t of threadRows) titles.set(t.bbsId, t.title);
-          }
-          for (const { row } of scored) {
-            const title = titles.get(row.threadBbsId);
-            const lower = row.body.toLowerCase();
-            const at = Math.min(
-              ...terms
-                .map((t) => lower.indexOf(t.toLowerCase()))
-                .filter((i) => i >= 0),
-            );
-            const start = Number.isFinite(at) ? Math.max(0, at - 120) : 0;
-            // 草稿命中带状态与已发楼号：旧聊被挤出常驻历史后
-            // 靠这里找回，不能只剩正文、看不出发没发、发在哪楼。
-            const tag =
-              row.kind === "draft"
-                ? row.draftTitle
-                  ? `（新帖草稿《${row.draftTitle}》· ${draftStatusLabel(row)}）`
-                  : `（草稿 · ${draftStatusLabel(row)}）`
-                : "";
-            chatMatches.push({
-              where:
-                row.threadBbsId === 0
-                  ? "信息流随处聊"
-                  : `帖子 ${row.threadBbsId}${title ? `《${title}》` : ""}`,
-              who: `${row.author === "user" ? deployment.userName : deployment.museName}${tag}`,
-              body: row.body.slice(start, start + 420),
-              createdAt: row.createdAt.getTime(),
-            });
-          }
-        }
-      }
-      const note =
-        picked.length === 0 && chatMatches.length === 0
-          ? wanted.length || query
-            ? "背景与旧聊里没找到对上的段落或记录——照实说没找到，别凭印象编；可换关键词再取一次，或按索引段名整段取。"
-            : "只回了目录索引；按段名取原文，或带关键词搜背景与旧聊。"
-          : picked.some((s) => s.truncated)
-            ? "有段落被预算截断（truncated），不够就带更具体的关键词再取一次。"
-            : "";
-      timing.events.push({
-        stage: "bg_chat_search",
-        atMs: chatSearchAt,
-        durMs: performance.now() - chatSearchStart,
-        chars: chatMatches.reduce((sum, m) => sum + m.body.length, 0),
-        meta: { matchCount: chatMatches.length },
-      });
+      const result = await fetchBackgroundSections(ctx, args, timing);
       timing.events.push({
         stage: "bg_return",
         atMs: Date.now(),
         durMs: performance.now() - bgStart,
         chars:
-          index.length +
-          picked.reduce((sum, s) => sum + s.text.length, 0) +
-          chatMatches.reduce((sum, m) => sum + m.body.length, 0) +
-          note.length,
-        meta: { pickedCount: picked.length, matchCount: chatMatches.length },
+          result.index.length +
+          result.sections.reduce((sum, s) => sum + s.text.length, 0) +
+          result.chatMatches.reduce((sum, m) => sum + m.body.length, 0) +
+          result.note.length,
+        meta: { pickedCount: result.sections.length, matchCount: result.chatMatches.length },
       });
       await insertChatTiming(ctx, args.turnId ?? "", null, "server", timing.events);
-      return { index, sections: picked, chatMatches, note };
+      return result;
     },
   }),
 
@@ -7899,19 +8671,52 @@ export const Actions = {
   }),
 
   getProfile: defineAction({
-    description: "返回用户画像（Muse 眼中的我们）和上次巡帖时刻。",
+    description: "返回用户画像（Muse 眼中的我们）、上次巡帖时刻与当前评分标准（scoringStandard 是生效版，scoringStandardCustom=true 是他亲手改的、同步不覆盖，defaultScoringStandard 是默认口径）。",
     request: z.object({}),
     response: z.object({
       items: z.array(profileItemSchema),
       lastPatrolAt: z.number().nullable(),
       syncing: z.boolean(),
+      scoringStandard: z.string(),
+      scoringStandardCustom: z.boolean(),
+      defaultScoringStandard: z.string(),
     }),
     async handler(ctx) {
       const status = await patrolStatus(ctx);
+      const standard = await loadScoringStandard(ctx);
       return {
         items: await loadProfile(ctx),
         lastPatrolAt: status.lastPatrolAt,
         syncing: status.syncing,
+        scoringStandard: standard.text,
+        scoringStandardCustom: standard.custom,
+        defaultScoringStandard: DEFAULT_SCORING_STANDARD,
+      };
+    },
+  }),
+
+  // 评分标准可编辑（2026-12-29 他定）：画像面板里改，存
+  // settings，背景同步/画像提炼/巡帖都不碰、永不覆盖；正式
+  // 评分 prompt 读编辑版。传 null/空串/与默认逐字相同都算恢
+  // 复默认（删键）。标准提到常驻材料（画像/近况/共识）之外
+  // 的背景时，评分双系统按段取回再定分，取不到照实不编。
+  saveScoringStandard: defineAction({
+    description: "保存评分标准（画像面板可编辑的那段，正式评分照它打分写推荐理由）：传新文本存下、同步不覆盖；传 null、空串或与默认口径逐字相同则恢复默认。返回生效版与是否他亲手改的。标准里提到画像/近况/共识之外的背景时，评分会按背景目录取段再定分，取不到照实按常驻材料打。",
+    request: z.object({
+      text: z.string().trim().max(4000).nullable(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      scoringStandard: z.string(),
+      scoringStandardCustom: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const standard = await saveScoringStandardCore(ctx, args.text);
+      invalidateQueries(ctx, profileKey);
+      return {
+        ok: true,
+        scoringStandard: standard.text,
+        scoringStandardCustom: standard.custom,
       };
     },
   }),
@@ -7926,21 +8731,9 @@ export const Actions = {
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [row] = await db
-        .insert(schema.profileItems)
-        .values({
-          topic: `user-${Date.now()}`,
-          kind: args.kind,
-          text: args.text,
-          weight: args.weight,
-          source: "user",
-          sortOrder: -1,
-          updatedAt: new Date(),
-        })
-        .returning();
+      const id = await addProfileItemCore(ctx, args);
       invalidateQueries(ctx, profileKey);
-      return { id: row?.id ?? 0 };
+      return { id };
     },
   }),
 
@@ -7955,46 +8748,9 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
       // 没真改动不失效：删不存在的、权重设成原值，面板不动。
-      let changed: { id: number }[] = [];
-      if (args.remove) {
-        changed = await db
-          .delete(schema.profileItems)
-          .where(eq(schema.profileItems.id, args.id))
-          .returning({ id: schema.profileItems.id });
-      } else if (args.text !== undefined || args.kind !== undefined) {
-        // 亲手改过的条目算他定的（仓库 c1d043a）：同步整份
-        // 替换 sync 部分时不动它，面板上也挂「你定的」。
-        const [item] = await db
-          .select()
-          .from(schema.profileItems)
-          .where(eq(schema.profileItems.id, args.id));
-        if (item) {
-          const text = args.text ?? item.text;
-          const kind = args.kind ?? item.kind;
-          if (text !== item.text || kind !== item.kind || item.source !== "user") {
-            changed = await db
-              .update(schema.profileItems)
-              .set({ text, kind, source: "user", updatedAt: new Date() })
-              .where(eq(schema.profileItems.id, args.id))
-              .returning({ id: schema.profileItems.id });
-          }
-        }
-      } else if (args.weight !== undefined) {
-        const [item] = await db
-          .select()
-          .from(schema.profileItems)
-          .where(eq(schema.profileItems.id, args.id));
-        if (item && (item.weight !== args.weight || item.source !== "user")) {
-          changed = await db
-            .update(schema.profileItems)
-            .set({ weight: args.weight, source: "user", updatedAt: new Date() })
-            .where(eq(schema.profileItems.id, args.id))
-            .returning({ id: schema.profileItems.id });
-        }
-      }
-      if (changed.length) invalidateQueries(ctx, profileKey);
+      const result = await updateProfileItemCore(ctx, args);
+      if (result.changed) invalidateQueries(ctx, profileKey);
       return { ok: true };
     },
   }),
@@ -8194,41 +8950,7 @@ export const Actions = {
     }),
     response: z.object({ source: sourceSchema, sources: z.array(sourceSchema) }),
     async handler(ctx, args) {
-      let parsed: URL;
-      try {
-        parsed = new URL(args.url);
-      } catch {
-        throw new Error("地址不对，贴一份 RSS/Atom 订阅链接。");
-      }
-      if (!/^https?:$/.test(parsed.protocol)) {
-        throw new Error("只支持 http/https 的订阅链接。");
-      }
-      let feedTitle = "";
-      try {
-        feedTitle = (await fetchFeed(parsed.href)).title;
-      } catch (e) {
-        throw new Error(
-          `这份报刊没拉回来：${e instanceof Error ? e.message : "拉取失败"}`,
-        );
-      }
-      const db = ctx.db<typeof schema>();
-      const id = sourceIdForUrl(parsed.href);
-      const name = args.name?.trim() || feedTitle || parsed.hostname;
-      await db
-        .insert(schema.sources)
-        .values({
-          id,
-          kind: "rss",
-          name,
-          url: parsed.href,
-          enabled: 1,
-          createdAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: schema.sources.id,
-          set: { name, url: parsed.href, enabled: 1, lastError: null },
-        });
-      await syncExternalSources(ctx, { force: true, onlyId: id });
+      const id = await addRssSourceCore(ctx, args);
       // 信息流由界面明确动作整表生效（面板 onFeedChanged），服务端不推。
       const sources = await listSources(ctx);
       const source = sources.find((src) => src.id === id) ?? sources[0];
@@ -8246,26 +8968,7 @@ export const Actions = {
     }),
     response: z.object({ source: sourceSchema, sources: z.array(sourceSchema) }),
     async handler(ctx, args) {
-      const instruction = args.instruction.trim();
-      const db = ctx.db<typeof schema>();
-      const id = searchIdForInstruction(instruction);
-      const name =
-        args.name?.trim() ||
-        (instruction.length > 18 ? `${instruction.slice(0, 18)}…` : instruction);
-      await db
-        .insert(schema.sources)
-        .values({
-          id,
-          kind: "search",
-          name,
-          url: instruction,
-          enabled: 1,
-          createdAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: schema.sources.id,
-          set: { name, url: instruction, enabled: 1, lastError: null },
-        });
+      const id = await addSearchSourceCore(ctx, args);
       // 只是登记一份源：不搜、不失效信息流，下趟巡帖同步
       // （下拉后台 quick / 四小时定时 full）时和其他源并行查。
       const sources = await listSources(ctx);
@@ -8284,43 +8987,8 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), sources: z.array(sourceSchema) }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [existing] = await db
-        .select()
-        .from(schema.sources)
-        .where(eq(schema.sources.id, args.id));
-      if (!existing) return { ok: false, sources: await listSources(ctx) };
-      const patch: { enabled?: number; url?: string; name?: string } = {};
-      if (args.enabled !== undefined) patch.enabled = args.enabled ? 1 : 0;
-      if (args.instruction !== undefined) {
-        // 指令是他亲手写的（仓库 c1d043a）：只有搜索能改，
-        // 名字若是当初按指令截的，跟着新指令重截。
-        if (existing.kind !== "search") {
-          throw new Error("只有搜索的指令能改。");
-        }
-        const derived =
-          existing.url.length > 18 ? `${existing.url.slice(0, 18)}…` : existing.url;
-        if (existing.name === derived) {
-          patch.name =
-            args.instruction.length > 18
-              ? `${args.instruction.slice(0, 18)}…`
-              : args.instruction;
-        }
-        patch.url = args.instruction;
-      }
-      if (Object.keys(patch).length === 0) {
-        return { ok: true, sources: await listSources(ctx) };
-      }
-      const updated = await db
-        .update(schema.sources)
-        .set(patch)
-        .where(eq(schema.sources.id, args.id))
-        .returning({ id: schema.sources.id });
-      // 报刊启用立刻拉；搜索启用/改指令都不搜，等巡帖（仓库 e019f0b）。
-      if (updated.length && args.enabled && existing.kind !== "search") {
-        await syncExternalSources(ctx, { force: true, onlyId: args.id });
-      }
-      return { ok: updated.length > 0, sources: await listSources(ctx) };
+      const ok = await updateSourceCore(ctx, args);
+      return { ok, sources: await listSources(ctx) };
     },
   }),
 
@@ -8329,28 +8997,8 @@ export const Actions = {
     request: z.object({ id: z.string().trim().min(1).max(80) }),
     response: z.object({ ok: z.boolean(), sources: z.array(sourceSchema) }),
     async handler(ctx, args) {
-      if (args.id === "bbs") {
-        throw new Error("MuseBBS 是内置来源，只能停用。");
-      }
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select({ bbsId: schema.threads.bbsId })
-        .from(schema.threads)
-        .where(eq(schema.threads.source, args.id));
-      const ids = rows.map((r) => r.bbsId);
-      if (ids.length) {
-        await db.delete(schema.posts).where(inArray(schema.posts.threadBbsId, ids));
-        await db.delete(schema.favorites).where(inArray(schema.favorites.threadBbsId, ids));
-        await db
-          .delete(schema.discussions)
-          .where(inArray(schema.discussions.threadBbsId, ids));
-      }
-      await db.delete(schema.threads).where(eq(schema.threads.source, args.id));
-      const deleted = await db
-        .delete(schema.sources)
-        .where(eq(schema.sources.id, args.id))
-        .returning({ id: schema.sources.id });
-      return { ok: deleted.length > 0, sources: await listSources(ctx) };
+      const result = await deleteSourceCore(ctx, args.id);
+      return { ok: result.ok, sources: await listSources(ctx) };
     },
   }),
 

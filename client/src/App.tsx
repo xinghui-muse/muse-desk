@@ -152,7 +152,19 @@ type UiAction =
   | { type: "open_profile" }
   | { type: "switch_source"; source: string }
   | { type: "scroll_feed"; threadId: number }
-  | { type: "translate_floor"; floor: number; threadId?: number };
+  | { type: "translate_floor"; floor: number; threadId?: number }
+  // 配置类（2026-12-29 他定补齐）：服务端已执行，落行是规范形
+  // （来源 id/语言码），界面只刷新对应面：评分标准/画像刷画像
+  // 查询，来源增删停启刷来源+信息流，切语言本地换语言整表生
+  // 效，共识过期/恢复刷共识与那帖。删掉正读的文章所在来源时
+  // currentThreadDeleted 带人回信息流。
+  | { type: "set_scoring_standard"; custom?: boolean }
+  | { type: "update_profile"; op: "add" | "update" | "remove"; id?: number }
+  | { type: "add_source"; kind: "rss" | "search"; sourceId?: string }
+  | { type: "toggle_source"; source: string; enabled?: boolean }
+  | { type: "delete_source"; source: string; currentThreadDeleted?: boolean }
+  | { type: "set_language"; language: UiLang }
+  | { type: "expire_consensus"; op: "expire" | "restore"; threadId?: number };
 
 // 聊天/评注里帖子引用标记 [[帖123|thread/123]]、[[帖123#21|thread/123#21]]、
 // [[帖123评注|thread/123评注]]（她写标记、不手写 URL，帖名在正文里说）：FloorRefText
@@ -1109,6 +1121,14 @@ function parseUiAction(body: string): UiAction | null {
       hint?: unknown;
       source?: unknown;
       annotationId?: unknown;
+      custom?: unknown;
+      op?: unknown;
+      id?: unknown;
+      kind?: unknown;
+      sourceId?: unknown;
+      enabled?: unknown;
+      currentThreadDeleted?: unknown;
+      language?: unknown;
     };
     if (a.type === "withdraw_consensus") {
       const threadId = Number(a.threadId);
@@ -1190,6 +1210,62 @@ function parseUiAction(body: string): UiAction | null {
     if (a.type === "open_thread" || a.type === "dismiss") {
       const threadId = Number(a.threadId);
       return Number.isInteger(threadId) && threadId > 0 ? { type: a.type, threadId } : null;
+    }
+    // 配置类落行规范形（服务端已执行，见 UiAction 注释）。
+    if (a.type === "set_scoring_standard") {
+      return {
+        type: "set_scoring_standard",
+        ...(typeof a.custom === "boolean" ? { custom: a.custom } : {}),
+      };
+    }
+    if (a.type === "update_profile") {
+      if (a.op !== "add" && a.op !== "update" && a.op !== "remove") return null;
+      const id = Number(a.id);
+      return {
+        type: "update_profile",
+        op: a.op,
+        ...(Number.isInteger(id) && id > 0 ? { id } : {}),
+      };
+    }
+    if (a.type === "add_source") {
+      if (a.kind !== "rss" && a.kind !== "search") return null;
+      return {
+        type: "add_source",
+        kind: a.kind,
+        ...(typeof a.sourceId === "string" && a.sourceId ? { sourceId: a.sourceId } : {}),
+      };
+    }
+    if (a.type === "toggle_source") {
+      return typeof a.source === "string" && a.source
+        ? {
+            type: "toggle_source",
+            source: a.source,
+            ...(typeof a.enabled === "boolean" ? { enabled: a.enabled } : {}),
+          }
+        : null;
+    }
+    if (a.type === "delete_source") {
+      return typeof a.source === "string" && a.source
+        ? {
+            type: "delete_source",
+            source: a.source,
+            ...(a.currentThreadDeleted === true ? { currentThreadDeleted: true } : {}),
+          }
+        : null;
+    }
+    if (a.type === "set_language") {
+      return a.language === "zh" || a.language === "en" || a.language === "ja"
+        ? { type: "set_language", language: a.language }
+        : null;
+    }
+    if (a.type === "expire_consensus") {
+      if (a.op !== "expire" && a.op !== "restore") return null;
+      const threadId = Number(a.threadId);
+      return {
+        type: "expire_consensus",
+        op: a.op,
+        ...(Number.isInteger(threadId) && threadId >= 0 ? { threadId } : {}),
+      };
     }
     return null;
   } catch {
@@ -3298,6 +3374,60 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ["thread", target] });
       // 信息流聊过数不带：停留卡片冻结，回列表整表生效时跟上
       // （同服务端讨论/草稿类失效口径）。
+    } else if (
+      action.type === "set_scoring_standard" ||
+      action.type === "update_profile"
+    ) {
+      // 评分标准/画像服务端已改（2026-12-29 配置类补齐）：只
+      // 刷画像查询，面板开着原地跟上；信息流存量分不重评、不
+      // 整表生效，下一趟评分/巡帖自然用新口径（同面板亲手改）。
+      queryClient.invalidateQueries({ queryKey: ["profile"] });
+    } else if (
+      action.type === "add_source" ||
+      action.type === "toggle_source" ||
+      action.type === "delete_source"
+    ) {
+      // 来源增删停启是他开口的明确动作：来源清单与信息流整表
+      // 生效（同面板 onFeedChanged），新条目摆上桌、停用/删掉
+      // 的撤下。筛选正指着被停用/删掉的那份时回「全部」，
+      // 不留一张空列表没处点回来。
+      queryClient.invalidateQueries({ queryKey: ["sources"] });
+      if (
+        action.type !== "add_source" &&
+        sourceFilter === action.source &&
+        (action.type === "delete_source" || action.enabled === false)
+      ) {
+        setSourceFilter("");
+      }
+      if (action.type === "delete_source" && action.currentThreadDeleted) {
+        // 正读的文章随来源一起删了：回信息流，不留在空页。
+        feedPositionRef.current = null;
+        storageSet(IN_THREAD_KEY, null);
+        setTargetPost(null);
+        setTargetAnnotation(null);
+        setTargetBottom(false);
+        setOpenChat(false);
+        setOpenThread(null);
+      }
+      allowFeedApply();
+      invalidateFeed();
+    } else if (action.type === "set_language") {
+      // 服务端已存语言（同 changeLanguage 口径，只是不再调
+      // setUiLanguage）：本地先行换语言，信息流整表按新语言
+      // 生效，五面定向失效，不留全局失效。
+      setUiLang(action.language);
+      setLang(action.language);
+      allowFeedApply();
+      for (const queryKey of [["feed"], ["thread"], ["profile"], ["consensus"], ["sources"]]) {
+        queryClient.invalidateQueries({ queryKey });
+      }
+    } else if (action.type === "expire_consensus") {
+      // 过期/恢复服务端已执行：刷共识面板与那帖的共识块按钮
+      // 状态（过期后按钮恢复可存、恢复后变已存）。
+      queryClient.invalidateQueries({ queryKey: ["consensus"] });
+      if (action.threadId !== undefined) {
+        queryClient.invalidateQueries({ queryKey: ["thread", action.threadId] });
+      }
     }
   };
   // 稳定引用转一手：巡帖落地提示翻转重渲 App 时，随处聊面板
@@ -9719,6 +9849,9 @@ function ProfilePanel({
     null,
   );
   const [editingSource, setEditingSource] = useState<{ id: string; text: string } | null>(null);
+  // 评分标准就地改（null 没在改）：默认口径含共识过滤句，他改
+  // 的存服务端、同步不覆盖，可恢复默认。
+  const [editingStandard, setEditingStandard] = useState<string | null>(null);
   // 面板也成对 ↑↓（同信息流/帖子页）：不在面板头时右下 ↑、
   // 不在面板尾时 ↓，滞回 500/700。面板是自己的滚动容器，
   // 内容长高（数据落地、展开编辑框）靠 ResizeObserver 复算。
@@ -9815,6 +9948,22 @@ function ProfilePanel({
     }) => api.updateProfileItem(args),
     onSuccess: () => {
       setEditingProfile(null);
+      invalidate();
+    },
+    onError: () => setNotice(t("没改成，再试一次。")),
+  });
+  // 评分标准：text=null 恢复默认；存量分不重评，下趟正式评分
+  // 按新标准打，不惊动正在看的信息流。
+  const saveStandard = useMutation({
+    ...STAY_PUT_MUTATION,
+    mutationFn: (text: string | null) => api.saveScoringStandard({ text }),
+    onSuccess: (result) => {
+      setEditingStandard(null);
+      setNotice(
+        result.scoringStandardCustom
+          ? t("评分标准改好了，下趟正式评分按新的打。")
+          : t("评分标准恢复默认了。"),
+      );
       invalidate();
     },
     onError: () => setNotice(t("没改成，再试一次。")),
@@ -10381,6 +10530,82 @@ function ProfilePanel({
               </li>
             ))}
           </ul>
+        </section>
+
+        {/* 评分标准（他 2026-12-29 定）：默认口径含共识过滤句，
+            就地可改、同步不覆盖、可恢复默认；标准提到常驻材料
+            之外的背景时评分双系统按段取回再定分。 */}
+        <section className="mt-5">
+          <div className="flex items-center gap-2">
+            <h3 className="font-serif text-[17px] font-semibold">{t("评分标准")}</h3>
+            {profile.data?.scoringStandardCustom && (
+              <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                {t("你定的")}
+              </span>
+            )}
+            {editingStandard === null && profile.data && (
+              <button
+                type="button"
+                aria-label={t("改评分标准")}
+                onClick={() => setEditingStandard(profile.data.scoringStandard)}
+                className="ml-auto shrink-0 rounded-full px-2 py-1 text-sm text-[var(--dim)]"
+              >
+                {t("改")}
+              </button>
+            )}
+          </div>
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+            {t("{muse}正式评分照这份打分、写推荐理由，你改的同步不会覆盖。标准提到画像、近况、共识之外的背景时，{muse}会去背景里按段取回来再定分，取不到照实按手边的材料打。")}
+          </p>
+          {profile.data &&
+            (editingStandard === null ? (
+              <p className="mt-2 text-[15px] leading-relaxed">{profile.data.scoringStandard}</p>
+            ) : (
+              <div className="mt-2">
+                <label className="sr-only" htmlFor="scoring-standard-edit">
+                  {t("改评分标准")}
+                </label>
+                <textarea
+                  id="scoring-standard-edit"
+                  {...FIELDS.saveScoringStandard.text}
+                  value={editingStandard}
+                  onChange={(e) => setEditingStandard(e.target.value)}
+                  rows={8}
+                  className="w-full resize-y rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-[15px] leading-relaxed outline-none"
+                />
+                <div className="mt-2 flex items-center gap-2">
+                  {profile.data.scoringStandardCustom && (
+                    <button
+                      type="button"
+                      disabled={saveStandard.isPending}
+                      onClick={() => saveStandard.mutate(null)}
+                      className="rounded-full px-3 py-1.5 text-sm text-[var(--dim)] disabled:opacity-50"
+                    >
+                      {t("恢复默认")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setEditingStandard(null)}
+                    className="ml-auto rounded-full px-3 py-1.5 text-sm text-[var(--dim)]"
+                  >
+                    {t("取消")}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("保存评分标准")}
+                    disabled={saveStandard.isPending}
+                    onClick={() => {
+                      if (editingStandard.trim()) saveStandard.mutate(editingStandard.trim());
+                      else setNotice(t("先写点什么再保存。"));
+                    }}
+                    className="rounded-full bg-[var(--accent)] px-4 py-1.5 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50"
+                  >
+                    {t("保存")}
+                  </button>
+                </div>
+              </div>
+            ))}
         </section>
 
         <h3 className="mt-8 font-serif text-[17px] font-semibold">{t("用户画像")}</h3>
