@@ -78,7 +78,17 @@ export const threads = sqliteTable("threads", {
   reasonJa: text("reason_ja"),
   score: real("score"),
   reason: text("reason"),
+  // 当前评注（信息流卡片显示的那条）：批总结挂该批最后一楼
+  // 下、逐楼短评拆开挂在各自楼下（discussions kind=annotation
+  // 行，两层并存），这里存批总结供卡片显示、点卡片落到那条
+  // （没写总结时存得分最高那楼的短评）。整批无价值时为空——
+  // 评没评过不看它，看 formalScored。
   annotation: text("annotation"),
+  // 正式评过没有（2026-12-29 他定逐楼评注+价值门）：有价值的
+  // 楼才写评注，整篇无价值照常打分但不写评注，annotation 为
+  // 空不再等于没评过。派评、信息流相关性门、巡帖粗排不覆盖
+  // 正式分都认这个标记（或存量 annotation 非空）。
+  formalScored: integer("formal_scored").notNull().default(0),
   scoredAt: integer("scored_at", { mode: "timestamp_ms" }),
   dismissed: integer("dismissed").notNull().default(0),
   favorited: integer("favorited").notNull().default(0),
@@ -182,11 +192,11 @@ export const discussions = sqliteTable("discussions", {
   author: text("author", { enum: ["user", "muse"] }).notNull(),
   // action 行是模型解读主人最后一句产出的结构化界面命令（仓库
   // b35289b），body 存 JSON，界面轮询到执行一次，不渲染成气泡。
-  // annotation 行是Muse对这帖的评注本身：不进聊天历史，落在它
-  // 覆盖的那批楼的最后一楼下（annotationFloor 记锚点楼号，
-  // 2026-12-28 他定；一条评注评多楼就挂其中最后一楼），重评
-  // 追加新的一条、原评注留在它那楼下不删（threads.annotation
-  // 只存当前版供卡片与增量重评对照）。它不是聊天回复：不计聊过
+  // annotation 行是Muse的评注本身，两层并存（2026-12-29 他
+  // 定）：逐楼短评落在它评的那一楼下面，批总结（几楼到几楼的
+  // 总结性评注）落在该批最后一楼下面，annotationFloor 记楼
+  // 号；不进聊天历史。threads.annotation 存批总结供卡片显示。
+  // 它不是聊天回复：不计聊过
   // 数、不亮未读点、不结束等待。聊天上下文仍带评注行（她记得
   // 自己评过什么），只是界面不摆进聊天框。
   kind: text("kind", { enum: ["chat", "draft", "action", "annotation"] })
@@ -206,10 +216,18 @@ export const discussions = sqliteTable("discussions", {
   // 认同一轮、turnSeq 认第几条（重试同 turnId+turnSeq 不重复
   // 落），moreComing=1 表示后面还有补条、界面等待态保持到末条
   // （moreComing=0）或超时。旧行三列为空/0，按一条结束读。
-  // 评注锚点楼号（kind=annotation 才有）：这条评注覆盖的那批
-  // 楼的最后一楼，界面把评注摆在那楼下面。存量由迁移按落地
-  // 时刻回填（最新一条认正式评游标）。
+  // 评注楼号（kind=annotation 才有）：这条评注评的那一楼，界面
+  // 把评注摆在那楼下面。逐楼评注之前整批一条的存量行锚点是
+  // 那批最后一楼；其中只评一楼的已认回那一楼（迁移 0025）。
   annotationFloor: integer("annotation_floor"),
+  // 批总结标记（kind=annotation 才有意义）：1 是几楼到几楼的
+  // 总结性评注、挂该批最后一楼下，0 是逐楼短评。界面据此在
+  // 批总结前面加横线区隔、框体与逐楼短评拉开（2026-12-29
+  // 他定）。识别口径同日定死：批总结只认跨两楼以上的批，单
+  // 楼一批的 summary 按那一楼的评注落地、标 0 不带线。存量
+  // 行先按落地批次回填（迁移 0024），单楼焦点的再认回逐楼
+  // 短评（迁移 0025、0026）。
+  annotationSummary: integer("annotation_summary").notNull().default(0),
   turnId: text("turn_id"),
   turnSeq: integer("turn_seq"),
   moreComing: integer("more_coming").notNull().default(0),

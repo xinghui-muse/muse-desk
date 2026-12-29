@@ -98,6 +98,16 @@ body {
   @keyframes fab-in { from { opacity: 0; } to { opacity: 1; } }
 }
 
+/* scroll_feed 滚到的那张卡高亮几秒：金色淡底，摘掉类名后靠
+   transition 自己淡回去，不重渲列表。 */
+.feed-card-flash {
+  background-color: color-mix(in srgb, var(--gold) 16%, transparent);
+  transition: background-color 700ms ease;
+}
+li[data-thread-id] {
+  transition: background-color 700ms ease;
+}
+
 /* 巡帖提示小条：巡帖中淡入常驻，巡完/节流提示一次——淡入、停
    一会儿、自己淡出（时长与 App 里清提示的定时器一致）。 */
 @keyframes patrol-pill-in {

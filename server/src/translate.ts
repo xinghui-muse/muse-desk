@@ -1,17 +1,16 @@
-// 内容自动翻译（仓库 src/translate.js 同一份语义，空间适配，
+// 内容翻译（仓库 src/translate.js 同一份语义，空间适配，
 // 4771942）：界面语言中/英/日可选，帖子标题、正文、楼层、批注
 // 译成所选语言、按语言缓存（title_zh/en/ja、posts.body_zh/en/ja），
 // 原文留着可切回。源语言字面判定：假名=日文、谚文=韩文、拉丁
 // 占绝对多数=英文、汉字为主=中文；同语言不译。翻译是界定清楚
-// 的转换活，空间走推理通道（独立版走自备 LLM）。巡帖只译卡片上看得见的（标题/主楼/显示楼），帖子页每楼
-// 自己的开关、点哪楼只译哪楼，不整串一次性译。订阅没带正文的
-// （bodyIsThin）先抓原文全文再译，卡片显示抓回来的正文。
+// 的转换活，空间走推理通道（独立版走自备 LLM）。不自动译
+// （他 2026-12-28 定）：巡帖/补活/换语言都不译，卡片与帖子页
+// 每楼自己的翻译钮、点哪楼只译哪楼。订阅没带正文的
+// （bodyIsThin）点译时先抓原文全文再译。
 
 import { z, type Ctx } from "@hatch/space-sdk";
 import { bodyIsThin } from "./sources";
 
-export const TRANSLATE_BATCH_MAX = 6;
-export const TRANSLATE_FAIL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const CHUNK_CHARS = 3500;
 
 export type UiLang = "zh" | "en" | "ja";

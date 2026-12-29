@@ -155,6 +155,34 @@
       "when": 1798481577369,
       "tag": "0022_annotation_under_floor",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1798532335952,
+      "tag": "0023_formal_scored_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1798534252613,
+      "tag": "0024_annotation_summary_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1798534662616,
+      "tag": "0025_reclassify_single_floor_annotations",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1798536060670,
+      "tag": "0026_reclassify_single_floor_summary_annotations",
+      "breakpoints": true
     }
   ]
 }

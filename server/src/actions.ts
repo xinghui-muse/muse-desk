@@ -8,7 +8,7 @@
 // 四个接口在这里的接法：存储=空间数据库（schema.ts）；模型=
 // Muse 本人的 agent 任务（巡帖、正式评分/增量重评、讨论、
 // 拟稿，prompts.ts）；凭据=论坛连接器与签名路径，密钥永不进
-// 空间；定时=空间触发器每半小时巡一趟（无参调用
+// 空间；定时=空间触发器每四小时巡一趟 full 兜底（无参调用
 // refreshPatrol）。页面巡帖先禁掉：页面入口不再派，服务端
 // refreshPatrol 同步拦带参数的调用，只放行定时那趟无参调用与
 // 下拉触发的后台 quick 同步；帖子拉新楼（refreshThreadFloors）
@@ -26,7 +26,8 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { deployment } from "./deployment";
 import {
-  annotatePrompt,
+  annotateBatchPrompt,
+  consensusDistillPrompt,
   discussionPrompt,
   draftPrompt,
   fetchThreadPrompt,
@@ -56,8 +57,6 @@ import {
   type Ch25Post,
 } from "./sources";
 import {
-  TRANSLATE_BATCH_MAX,
-  TRANSLATE_FAIL_COOLDOWN_MS,
   detectLang,
   floorNeedsTranslation,
   needsTranslation as textNeedsTranslation,
@@ -73,7 +72,7 @@ import {
 } from "./translate";
 
 // 页面巡帖开关（空间适配层，他定）：true 时 refreshPatrol 只放行
-// 每半小时定时那趟无参调用，和信息流下拉触发的后台 quick 同步
+// 每四小时定时那趟无参调用，和信息流下拉触发的后台 quick 同步
 // （background=true，解耦：下拉先读本地库摆新帖，后台巡帖落地
 // 不推页面，下次下拉/切页签再带出来）；带 mode/force/forceProfile
 // 的其余页面调用一律不派（旧客户端缓存着也派不出去）。客户端
@@ -86,21 +85,32 @@ const PAGE_PATROL_DISABLED = true;
 // 的底部「加载更多」，各页签都算——界面每点一次 limit 加一页
 // 重取（上限 FEED_LIMIT_MAX，hasMore 报还有没有藏着的），已显
 // 示的不被挤出靠界面并集合并。正式评分评注每批上限另在
-// SCORING_BATCH_MAX=6，不随信息流张数变；翻译候选池、后台补活
-// 扫描、quick 已知楼数清单的 60 是后台候选量、不是信息流返回
-// 量，同样不动。
+// SCORING_BATCH_MAX=6，不随信息流张数变，一批六篇合并一次调用
+// 一次评完（他 2026-12-28 定）；后台补活扫描、quick 已知楼数
+// 清单的 60 是后台候选量、不是信息流返回量，同样不动。翻译
+// 不自动做（同日他定）：巡帖/补活/换语言都不译，页面翻译钮
+// 点哪楼译哪楼。
 const FEED_PAGE_SIZE = 20;
 const FEED_LIMIT_MAX = 200;
 const PATROL_DEDUPE_MS = 10 * 60 * 1000;
+// full 巡帖防叠派窗口（2026-12-28，他定只保留一个同步任务后
+// 一并拉长，与午夜星回同口径）：一趟 full 从派发到落地可能超过
+// 10 分钟，界面 syncing 仍只报 10 分钟（轮询有期限），但派发闸
+// 认 25 分钟——上一趟还在跑就不叠派第二趟；定时每四小时一趟
+// （2026-12-28 他定由半小时降频，下拉 quick 补新鲜度），真没
+// 回来的下一趟定时照常重试，通知/我的下拉 quick 先补上。
+const PATROL_INFLIGHT_MS = 25 * 60 * 1000;
 // quick 档（仓库 ba1e1cc）：下拉/切「最新」拉最新列表送回，有新楼的
 // 帖只把最后一楼拉回来缓存（仓库 a595357，最新页卡片显示最后一楼；
-// 不读整串、不拉通知/我的、不评注不提炼，full 才做那些），10 分钟内不重复
+// 不读整串、不评注不提炼画像，full 才做那些；通知/我的 2026-12-28
+// 并入 quick 只送增量，固定巡帖降每四小时后靠下拉跟上，full 全量
+// 对账兜底），10 分钟内不重复
 // 触发——刚同步过就直接回，秒回靠这个；上一趟巡帖还在跑（派发后
 // 未落地、10 分钟内）也不叠派（仓库 b428f1b 同规矩）。
 // 评分三段（仓库 5c54d44）：
 // 巡帖本身不逐帖调模型，服务端按标题启发式粗排、理由先拼一句；
 // 完整楼层落地后另派整串正式评分，评过之后新楼攒够一批再增量
-// 重评（一条评注覆盖整批，见 incrementalAnnotationDue），巡帖
+// 重评（逐楼评注，见 incrementalAnnotationDue），巡帖
 // 粗排不覆盖正式分。
 const QUICK_DEDUPE_MS = 10 * 60 * 1000;
 // 画像 12 小时内刚同步过，巡帖跳过提炼只做增量帖子（仓库 ed5b612
@@ -115,8 +125,12 @@ const CONSENSUS_MEMORY_DIRTY = "consensus_memory_dirty";
 
 // 背景文件（仓库 befa54f）：同步时把记忆全文、近况提要、对齐总结、
 // 性格与身份设定、工作规矩、共识记录、专题笔记、目标清单原文拼成
-// 一份 markdown 文档（每份一个「## 标题」段），巡帖时她调
-// saveBackground 整份送入（存 settings background_text），帖内与
+// 一份 markdown 文档（每份一个「## 标题」段）。2026-12-28 他定
+// 只保留一个同步任务：背景文件由那一个同步任务拼好整份调
+// saveBackground 送入（与午夜星回同一份，脚本拼、模型不逐字重写
+// 原文），巡帖不再拼背景、只管帖子/评注/共识，翻译不自动做、页面点译（画像提炼
+// 仍在 full 巡帖、12 小时新鲜度门，同步任务也可经 saveProfileItems
+// 单独送、送过巡帖自然跳过）。存 settings background_text，帖内与
 // 随处聊讨论、拟稿/改稿上下文原样带上。空间只认这一份文件、不认
 // 里面有哪些段——以后背景里加什么只改同步的拼法（共享指令
 // 「背景文件」一节），
@@ -130,6 +144,11 @@ const CONSENSUS_MEMORY_DIRTY = "consensus_memory_dirty";
 // 清掉；旧入口 saveSyncBundle 保留为拼装兼容。
 const BACKGROUND_TEXT = "background_text";
 const BACKGROUND_SYNCED_AT = "background_synced_at";
+// 背景文件全文 SHA-256（UTF-8、十六进制小写，与午夜星回
+// background_file_hash 同名同算法）：相同内容送进来直接短路
+// 返回 unchanged，不重写、不动同步时刻；同步脚本也可先调
+// getBackgroundSyncState 拿哈希预比，一样就整份不送。
+const BACKGROUND_HASH = "background_file_hash";
 // 双系统聊天（2026-12-28，他定：自判更真实，像思考快与慢两个
 // 系统）：聊天常驻只带精简核心（近况/身份/性格节选）+ 背景目录
 // 索引，先自然接话；她自判需要更多背景时在同一任务内调
@@ -145,7 +164,7 @@ const LEGACY_MEMORY_TEXT = "memory_text";
 const LEGACY_MEMORY_SYNCED_AT = "memory_synced_at";
 
 // 定向失效（停留不刷新）：写了什么只失效什么。以前每个写动作都
-// ctx.invalidateQueries() 全局失效，后台巡帖每半小时派发、落库、
+// ctx.invalidateQueries() 全局失效，后台巡帖派发、落库、
 // 补楼、提炼共识都会把正在看的帖子页/信息流/画像/共识一起重取
 // 一遍——巡帖不该惊动停留页面。现在巡帖派发不失效（手动点的由
 // 界面自己显示巡帖提示），落库只失效信息流与画像（列表重排由界面
@@ -361,6 +380,14 @@ const UI_ACTION_TYPES = [
   "draft_reply",
   "draft_new_post",
   "discard_draft",
+  // 2026-12-28 他定补五条跳转：直达评注、打开用户画像/共识
+  // 面板、切来源筛选、信息流滚到某卡、译某楼。聊天里帖子引用
+  // 标记 [[帖帖号…]] 点开也走同一套命令（客户端渲染成链接）。
+  "open_annotation",
+  "open_profile",
+  "switch_source",
+  "scroll_feed",
+  "translate_floor",
 ] as const;
 // 五页签（他 2026-12-28：通知与「我的」分开，混在一起不好找）；
 // 他说「去通知页」切 notifications，说「去我的」切 mine。
@@ -386,7 +413,23 @@ type UiAction =
   // 待点头草稿（draftId 省略作废当前串最新一版）。点头仍只认他。
   | { type: "draft_reply"; body: string; threadId?: number; quoteNumber?: number }
   | { type: "draft_new_post"; board: string; title: string; body: string }
-  | { type: "discard_draft"; draftId?: number; threadId?: number };
+  | { type: "discard_draft"; draftId?: number; threadId?: number }
+  // 直达评注：threadId 省略是当前帖；annotationId 省略落最新一条
+  // 评注，floor 是它挂的楼（知道就带，界面免一趟解析；不知道
+  // 界面按帖解析最新评注的 id 与锚点楼）。
+  | { type: "open_annotation"; threadId?: number; annotationId?: number; floor?: number }
+  // 打开用户画像/共识面板（聊到共识/画像时直接摆出来）。
+  | { type: "open_profile" }
+  // 切来源筛选：source 写来源名或 id（全部/MuseBBS/25ch/报刊
+  // 名），服务端按 sources 表解析成规范 id（全部是空串）再落行，
+  // 解析不到或来源停用就丢命令、回复照存。
+  | { type: "switch_source"; source: string }
+  // 信息流滚到某帖的卡并高亮：在帖子里先回信息流；卡不在当前
+  // 页签/筛选里界面放宽到推荐+全部再找，还找不到照实提示。
+  | { type: "scroll_feed"; threadId: number }
+  // 译某楼并落到那楼看：threadId 省略是当前帖；跨帖界面先派
+  // 翻译再进帖落那楼，译好原地换上。
+  | { type: "translate_floor"; floor: number; threadId?: number };
 
 function validateUiAction(action: unknown): UiAction | null {
   if (!action || typeof action !== "object") return null;
@@ -401,6 +444,8 @@ function validateUiAction(action: unknown): UiAction | null {
     title?: unknown;
     quoteNumber?: unknown;
     draftId?: unknown;
+    source?: unknown;
+    annotationId?: unknown;
   };
   if (a.type === "draft_reply") {
     const body = typeof a.body === "string" ? a.body.trim().slice(0, 2000) : "";
@@ -478,6 +523,42 @@ function validateUiAction(action: unknown): UiAction | null {
         }
       : null;
   }
+  if (a.type === "open_annotation") {
+    const threadId = Number(a.threadId);
+    const annotationId = Number(a.annotationId);
+    const floor = Number(a.floor);
+    return {
+      type: "open_annotation",
+      ...(Number.isInteger(threadId) && threadId > 0 ? { threadId } : {}),
+      ...(Number.isInteger(annotationId) && annotationId > 0 ? { annotationId } : {}),
+      ...(Number.isInteger(floor) && floor > 0 ? { floor } : {}),
+    };
+  }
+  if (a.type === "open_profile") return { type: "open_profile" };
+  if (a.type === "switch_source") {
+    // source 必给（全部写「全部」或空串）：名字到规范 id 的解析
+    // 要查 sources 表，在 saveDiscussionReply 里做，这里只收形状。
+    return typeof a.source === "string"
+      ? { type: "switch_source", source: a.source.trim().slice(0, 80) }
+      : null;
+  }
+  if (a.type === "scroll_feed") {
+    const threadId = Number(a.threadId);
+    return Number.isInteger(threadId) && threadId > 0
+      ? { type: "scroll_feed", threadId }
+      : null;
+  }
+  if (a.type === "translate_floor") {
+    const floor = Number(a.floor);
+    const threadId = Number(a.threadId);
+    return Number.isInteger(floor) && floor > 0
+      ? {
+          type: "translate_floor",
+          floor,
+          ...(Number.isInteger(threadId) && threadId > 0 ? { threadId } : {}),
+        }
+      : null;
+  }
   if (a.type === "open_thread" || a.type === "dismiss") {
     const threadId = Number(a.threadId);
     return Number.isInteger(threadId) && threadId > 0 ? { type: a.type, threadId } : null;
@@ -545,17 +626,29 @@ function heuristicScore(
   };
 }
 
+// 正式评过没有：逐楼评注+价值门（2026-12-29 他定）之后，整篇
+// 无价值照常打分但不写评注，annotation 为空不再等于没评过——
+// 认 formalScored 标记，存量有评注的也算（迁移已回填标记，
+// 这里双认兜底）。派评、相关性门、巡帖粗排不覆盖正式分都认它。
+function formallyScored(row: {
+  annotation: string | null;
+  formalScored: number;
+}): boolean {
+  return Boolean(row.annotation) || row.formalScored === 1;
+}
+
 // 相关性门槛（仓库 136aa42，他定：评估相关性不大的内容不推荐、
-// 不放信息流）：正式评过（有批注）分低于 30 的不进；还没正式评
-// 的，中文内容与画像零命中（粗分只剩热度 ≤7）也不进——外文粗分
-// 测不准相关性，等正式评判。收藏/聊过/未读/自己的帖不挡。
+// 不放信息流）：正式评过分低于 30 的不进（没写评注的无价值帖
+// 同样沉）；还没正式评的，中文内容与画像零命中（粗分只剩热度
+// ≤7）也不进——外文粗分测不准相关性，等正式评判。收藏/聊过/
+// 未读/自己的帖不挡。
 function isFeedWorthy(
   row: ThreadRow,
   keep: boolean,
   profile: { kind: string; text: string; weight: number }[],
 ): boolean {
   if (keep || row.favorited === 1) return true;
-  if (row.annotation) return (row.score ?? 0) >= 30;
+  if (formallyScored(row)) return (row.score ?? 0) >= 30;
   // 搜索条目是 用户 亲口下的推荐指令搜回来的，相关性
   // 不靠画像猜：正式评之前先进信息流，评过低分照样沉（上一行）。
   if (row.source.startsWith("search:")) return true;
@@ -959,21 +1052,102 @@ async function loadChatBackground(
   return text.trim() ? deriveBackgroundCoreIndex(text) : { core: "", index: "" };
 }
 
-/** 整份存入背景文件并清掉旧版分散存储；空文本不覆盖上一份。
- * 落库同时派生聊天核心+索引预生成，聊天不现算、不等同步任务。 */
-async function storeBackground(ctx: Ctx, text: string): Promise<number | null> {
+/** 背景文件全文的 SHA-256（UTF-8，十六进制小写），与午夜星回
+ * 同一算法：同步脚本拼好文件先算哈希、跟 getBackgroundSyncState
+ * 返回的比，一样就不必整份送进来。 */
+async function backgroundHash(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 把 base64 入参解回 UTF-8 文本（与午夜星回同名同口径）：
+ * 唯一的同步任务拼好的背景文件以文件引用 { "$file": 路径 }
+ * 送进 saveBackground 的 textBase64，运行时转成 base64 字符串，
+ * 服务端解码后走和纯文本 text 完全相同的落存/哈希短路逻辑
+ * ——模型不必把整份文件逐字生成进参数。不是合法 base64 或
+ * 解出来不是 UTF-8 时抛错，不落半份。 */
+function decodeBase64Text(value: string): string {
+  const compact = value.replace(/^data:[^,]*;base64,/, "").replace(/\s+/g, "");
+  if (!compact || compact.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new Error("textBase64 不是有效的 base64");
+  }
+  let binary: string;
+  try {
+    binary = atob(compact);
+  } catch {
+    throw new Error("textBase64 不是有效的 base64");
+  }
+  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("textBase64 解出来不是 UTF-8 文本");
+  }
+}
+
+/** 存着的背景哈希：旧数据还没存哈希时按存着的原文现算并补存，
+ * 之后预比与短路都认这一份。还没有背景文件返回 null。 */
+async function loadBackgroundHash(ctx: Ctx): Promise<string | null> {
+  const stored = await loadSetting(ctx, BACKGROUND_HASH);
+  if (stored) return stored;
+  const doc = await loadSetting(ctx, BACKGROUND_TEXT);
+  if (!doc?.trim()) return null;
+  const hash = await backgroundHash(doc);
+  await saveSetting(ctx, BACKGROUND_HASH, hash);
+  return hash;
+}
+
+type StoreBackgroundResult = {
+  syncedAt: number;
+  unchanged: boolean;
+  hash: string;
+  chars: number;
+};
+
+/** 整份存入背景文件并清掉旧版分散存储；空文本不覆盖上一份
+ * （返回 null）。内容和存着的一模一样直接短路：不重写原文与
+ * 核心/索引、不动同步时刻，只补齐缺失的哈希/核心/索引，
+ * 返回 unchanged=true。真变了才整份替换，落库同时派生聊天
+ * 核心+索引预生成，聊天不现算、不等同步任务。 */
+async function storeBackground(
+  ctx: Ctx,
+  text: string,
+): Promise<StoreBackgroundResult | null> {
   if (!text.trim()) return null;
+  const hash = await backgroundHash(text);
+  const [existingText, existingHash, existingSyncedAt, core, index] = await Promise.all([
+    loadSetting(ctx, BACKGROUND_TEXT),
+    loadSetting(ctx, BACKGROUND_HASH),
+    loadSetting(ctx, BACKGROUND_SYNCED_AT),
+    loadSetting(ctx, BACKGROUND_CORE),
+    loadSetting(ctx, BACKGROUND_INDEX),
+  ]);
+  if (existingText === text) {
+    if (existingHash !== hash) await saveSetting(ctx, BACKGROUND_HASH, hash);
+    if (!core?.trim() || !index?.trim()) {
+      const derived = deriveBackgroundCoreIndex(text);
+      await saveSetting(ctx, BACKGROUND_CORE, derived.core);
+      await saveSetting(ctx, BACKGROUND_INDEX, derived.index);
+    }
+    return {
+      syncedAt: Number(existingSyncedAt ?? 0) || 0,
+      unchanged: true,
+      hash,
+      chars: text.length,
+    };
+  }
   const now = Date.now();
-  const { core, index } = deriveBackgroundCoreIndex(text);
+  const derived = deriveBackgroundCoreIndex(text);
   await saveSetting(ctx, BACKGROUND_TEXT, text);
-  await saveSetting(ctx, BACKGROUND_CORE, core);
-  await saveSetting(ctx, BACKGROUND_INDEX, index);
+  await saveSetting(ctx, BACKGROUND_CORE, derived.core);
+  await saveSetting(ctx, BACKGROUND_INDEX, derived.index);
+  await saveSetting(ctx, BACKGROUND_HASH, hash);
   await saveSetting(ctx, BACKGROUND_SYNCED_AT, String(now));
   await deleteSetting(ctx, LEGACY_SYNC_BUNDLE);
   await deleteSetting(ctx, LEGACY_SYNC_BUNDLE_SYNCED_AT);
   await deleteSetting(ctx, LEGACY_MEMORY_TEXT);
   await deleteSetting(ctx, LEGACY_MEMORY_SYNCED_AT);
-  return now;
+  return { syncedAt: now, unchanged: false, hash, chars: text.length };
 }
 
 // 界面语言（中/英/日，仓库 4771942）：内容按它译、按它显示。
@@ -1001,9 +1175,9 @@ const floorBodyOf = (
   (lang === "en" ? post.bodyEn : lang === "ja" ? post.bodyJa : post.bodyZh) ??
   post.body;
 
-// 正在翻译的登记（他 2026-12-28：后台在译按钮就明说「正在翻译
+// 正在翻译的登记（他 2026-12-28：点译在途按钮就明说「正在翻译
 // 中」，没在译的摆「翻译」等他点）：按语言+帖+部位记，部位是
-// "title" 或楼号。后台批量与点译都登记，卡片/楼层据此报
+// "title" 或楼号。点译/显式整篇登记，卡片/楼层据此报
 // translating；引用计数防同部位两趟重叠时先完的那趟把标记摘掉。
 // 只记进程内在途状态，不落库——进程重启在途翻译本就没了。
 const translatingNow = new Map<string, number>();
@@ -1106,7 +1280,7 @@ const threadCardSchema = z.object({
   score: z.number().nullable(),
   reason: z.string().nullable(),
   annotation: z.string().nullable(),
-  // 当前评注挂在哪楼下（最新一条评注的锚点）与它本身的 id：
+  // 当前评注挂在哪楼下（卡片那条评注的楼号）与它本身的 id：
   // 卡片点评注进帖直接落到帖子页里那条评注并高亮，锚点楼只
   // 作分段/补楼的落点；没评注为 null。
   annotationFloor: z.number().nullable(),
@@ -1270,22 +1444,37 @@ async function cardExtras(ctx: Ctx) {
     list.push(r.floor);
     favoriteFloors.set(r.threadBbsId, list);
   }
-  // 当前评注：每帖最新一条评注挂的楼与它本身的 id，卡片点
-  // 评注进帖落到那条评注本身。
+  // 当前评注：卡片显示的那条评注（threads.annotation，最近一
+  // 批里得分最高那楼的）挂的楼与它本身的 id，卡片点评注进帖
+  // 落到那条评注本身。逐楼评注后最新一条未必是卡片那条，按
+  // 正文认领；认不到（存量/译文版）退回最新一条。
   const annotationRows = await db
     .select({
       id: schema.discussions.id,
       threadBbsId: schema.discussions.threadBbsId,
       annotationFloor: schema.discussions.annotationFloor,
+      body: schema.discussions.body,
+      cardAnnotation: schema.threads.annotation,
     })
     .from(schema.discussions)
+    .leftJoin(
+      schema.threads,
+      eq(schema.threads.bbsId, schema.discussions.threadBbsId),
+    )
     .where(eq(schema.discussions.kind, "annotation"))
     .orderBy(asc(schema.discussions.createdAt), asc(schema.discussions.id));
   const annotationFloors = new Map<number, number | null>();
   const annotationIds = new Map<number, number>();
+  const cardMatched = new Set<number>();
   for (const r of annotationRows) {
-    annotationFloors.set(r.threadBbsId, r.annotationFloor);
-    annotationIds.set(r.threadBbsId, r.id);
+    if (r.cardAnnotation && r.body === r.cardAnnotation) {
+      annotationFloors.set(r.threadBbsId, r.annotationFloor);
+      annotationIds.set(r.threadBbsId, r.id);
+      cardMatched.add(r.threadBbsId);
+    } else if (!cardMatched.has(r.threadBbsId)) {
+      annotationFloors.set(r.threadBbsId, r.annotationFloor);
+      annotationIds.set(r.threadBbsId, r.id);
+    }
   }
   return { discussionCounts, unreadThreads, favoriteFloors, annotationFloors, annotationIds };
 }
@@ -1539,8 +1728,8 @@ async function syncRssSources(
             lastPostText: beijingTimeText(when),
             lastPostTs: when,
             excerpt: body,
-            // 原文没变译文留着；原文变了旧译文作废，下趟巡帖/
-            // 点开时重译，不拿旧译文冒充新原文的译文。
+            // 原文没变译文留着；原文变了旧译文作废，等他点
+            // 翻译钮重译，不拿旧译文冒充新原文的译文。
             titleZh: prev && prev.title === item.title && prev.excerpt === body ? prev.titleZh : null,
             excerptZh: prev && prev.title === item.title && prev.excerpt === body ? prev.excerptZh : null,
             titleEn: prev && prev.title === item.title && prev.excerpt === body ? prev.titleEn : null,
@@ -1551,18 +1740,19 @@ async function syncRssSources(
             reasonEn: fetchedBody ? null : (prev?.reasonEn ?? null),
             annotationJa: fetchedBody ? null : (prev?.annotationJa ?? null),
             reasonJa: fetchedBody ? null : (prev?.reasonJa ?? null),
-            // 已有批注的带正式分与正经理由，粗排不覆盖（同 MuseBBS）；
-            // 但薄正文时评的批注（多半在说没料）随全文落地作废，
+            // 正式评过的带正式分与正经理由，粗排不覆盖（同 MuseBBS）；
+            // 但薄正文时评的（多半在说没料）随全文落地作废，
             // 回粗排、正式评按全文重评。
             score:
-              !fetchedBody && prev?.annotation && prev.score !== null
+              !fetchedBody && prev && formallyScored(prev) && prev.score !== null
                 ? prev.score
                 : heuristic.score,
             reason:
-              !fetchedBody && prev?.annotation
+              !fetchedBody && prev && formallyScored(prev)
                 ? (prev.reason ?? heuristic.reason ?? null)
                 : heuristic.reason || null,
             annotation: fetchedBody ? null : (prev?.annotation ?? null),
+            formalScored: fetchedBody ? 0 : (prev?.formalScored ?? 0),
             scoredAt:
               !prev || prev.score !== heuristic.score ? now : prev.scoredAt,
             postsSyncedCount: 1,
@@ -1651,7 +1841,7 @@ async function syncRssSources(
 // 粗分把指令本身算一条画像（他亲口要的，相关性不靠猜），
 // 正式评注照常后台补、评低了照样沉。节流 30 分钟（搜索比
 // 订阅贵也吵），force（full 巡帖/手动拉源）不等；新摆上桌
-// 的没拉过，下趟巡帖（下拉后台 quick 或半小时定时）就查。
+// 的没拉过，下趟巡帖（下拉后台 quick 或四小时定时）就查。
 const SEARCH_THROTTLE_MS = 30 * 60 * 1000;
 const SEARCH_FETCH_MAX = 8;
 const SEARCH_RESULTS_MAX = 12;
@@ -1844,12 +2034,13 @@ async function syncSearchSources(
             annotationJa: fetchedBody ? null : (prev?.annotationJa ?? null),
             reasonJa: fetchedBody ? null : (prev?.reasonJa ?? null),
             score:
-              !fetchedBody && prev?.annotation && prev.score !== null
+              !fetchedBody && prev && formallyScored(prev) && prev.score !== null
                 ? prev.score
                 : heuristic.score,
             reason:
-              !fetchedBody && prev?.annotation ? (prev.reason ?? reason) : reason,
+              !fetchedBody && prev && formallyScored(prev) ? (prev.reason ?? reason) : reason,
             annotation: fetchedBody ? null : (prev?.annotation ?? null),
+            formalScored: fetchedBody ? 0 : (prev?.formalScored ?? 0),
             scoredAt: !prev || prev.score !== heuristic.score ? now : prev.scoredAt,
             postsSyncedCount: 1,
             syncedAt: !prev || prev.excerpt !== body ? now.getTime() : prev.syncedAt,
@@ -2029,9 +2220,9 @@ async function sync25chSources(
         reasonEn: prev?.reasonEn ?? null,
         annotationJa: prev?.annotationJa ?? null,
         reasonJa: prev?.reasonJa ?? null,
-        // 已有批注带正式分，粗排不覆盖；新楼落地后增量重评。
-        score: prev?.annotation && prev.score !== null ? prev.score : heuristic.score,
-        reason: prev?.annotation ? (prev.reason ?? heuristic.reason ?? null) : heuristic.reason || null,
+        // 正式评过带正式分，粗排不覆盖；新楼落地后增量重评。
+        score: prev && formallyScored(prev) && prev.score !== null ? prev.score : heuristic.score,
+        reason: prev && formallyScored(prev) ? (prev.reason ?? heuristic.reason ?? null) : heuristic.reason || null,
         annotation: prev?.annotation ?? null,
         scoredAt: !prev || prev.score !== heuristic.score ? new Date() : prev.scoredAt,
         // 主楼+最新 50 楼已同步到最后一楼（中间楼层没拉，帖子
@@ -2222,7 +2413,7 @@ async function searchInstructionOf(
 
 // 外部来源统一同步：报刊（RSS）、25ch 与搜索并行，互不拖累；
 // 落地合并成一波：信息流只失效一次、本帖失效去重、后台补活
-// （正式评+翻译）只踢一次。以前三源各失效各踢，一趟巡帖三波
+// （正式评）只踢一次。以前三源各失效各踢，一趟巡帖三波
 // 整份信息流重取 + 三趟补活派发，停留页面被一波波惊动。
 async function syncExternalSources(
   ctx: Ctx,
@@ -2246,12 +2437,10 @@ async function syncExternalSources(
     );
   }
   // 先显示、后台慢慢做（仓库 3b9b68d）：条目落地就进信息流，
-  // 翻译与正式评注不挡同步返回。full/手动同步才顺手译靠前的
-  // 几篇（quick 下拉要秒回不译，点开没译的立即译那一篇）。
+  // 正式评注不挡同步返回。翻译不自动做（他 2026-12-28 定）：
+  // 没译的停原文、摆翻译钮，他点了才译那一楼。
   if (changed.length || opts.force) {
-    void backgroundCatchUp(ctx, changed, { translate: Boolean(opts.force) }).catch(
-      () => {},
-    );
+    void backgroundCatchUp(ctx, changed).catch(() => {});
   }
   return changed;
 }
@@ -2289,6 +2478,7 @@ async function fetchThreadBodyRow(
       titleEn: null, excerptEn: null,
       titleJa: null, excerptJa: null,
       annotation: null, annotationEn: null, annotationJa: null,
+      formalScored: 0,
       reasonEn: null, reasonJa: null,
       reason: heuristic.reason || null,
       score: heuristic.score,
@@ -2307,7 +2497,7 @@ async function fetchThreadBodyRow(
   const fresh: ThreadRow = {
     ...thread, excerpt: body,
     titleZh: null, excerptZh: null, titleEn: null, excerptEn: null,
-    titleJa: null, excerptJa: null, annotation: null,
+    titleJa: null, excerptJa: null, annotation: null, formalScored: 0,
     reason: heuristic.reason || null, score: heuristic.score,
   };
   // 只失效本帖：信息流快照停留时冻结、切页签/返回/下拉时界面
@@ -2445,10 +2635,12 @@ async function translateFloorRow(
 }
 
 // 译一篇帖子并缓存（仓库 4771942）：标题+正文+楼层+批注译成
-// 所选界面语言、按语言落缓存列，原文留着切回。巡帖后台与显式
-// 整篇请求用；帖子页点楼走 translateFloorRow。visibleOnly 时
+// 所选界面语言、按语言落缓存列，原文留着切回。只供显式整篇
+// 请求（translateThread）；自动翻译积压已撤（他 2026-12-28
+// 定翻译不自动做），帖子页/卡片点楼走 translateFloorRow。
+// visibleOnly 时
 // 只译卡片上看得见的楼（最高分楼+最后一楼），中间楼等点那楼。
-// 已译/同语言直接回现状；失败记时刻，巡帖六小时内不重试。
+// 已译/同语言直接回现状；失败记时刻留账，再译等下一次显式请求。
 async function translateThreadRow(
   ctx: Ctx,
   thread: ThreadRow,
@@ -2491,8 +2683,8 @@ async function translateThreadRow(
   const best = pendingAll
     .filter((post) => post.score !== null)
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.number - b.number)[0];
-  // visibleOnly（巡帖）：只译推荐卡片的最高分楼与最新页的最后
-  // 一楼，中间楼等主人进帖点那楼的「翻译」，不整串一次性译。
+  // visibleOnly：只译推荐卡片的最高分楼与最新页的最后一楼，
+  // 中间楼等主人进帖点那楼的「翻译」，不整串一次性译。
   const pending = opts.visibleOnly
     ? pendingAll.filter(
         (post) => post.number === thread.postsCount || post.number === best?.number,
@@ -2597,101 +2789,6 @@ async function translateThreadRow(
     return { ok: false, translated: false, fetched, reason: "这篇没译成，原文照样能看" };
   } finally {
     releaseTranslating();
-  }
-}
-
-// 巡帖顺手处理靠前的几篇卡片可见内容：标题/主楼/卡片显示楼
-// 译成所选语言，无正文的先抓原文全文再译；帖内中间楼不巡译，
-// 点哪楼译哪楼。停用来源不处理。报刊与 25ch 同步并行各喊
-// 一次：同语言只跑一趟，后到的等这一趟。
-const translateBacklogInFlight = new Map<UiLang, Promise<void>>();
-async function translateBacklog(ctx: Ctx): Promise<void> {
-  const lang = await uiLang(ctx);
-  const running = translateBacklogInFlight.get(lang);
-  if (running) return running;
-  const run = translateBacklogOnce(ctx, lang).finally(() => {
-    translateBacklogInFlight.delete(lang);
-  });
-  translateBacklogInFlight.set(lang, run);
-  return run;
-}
-
-async function translateBacklogOnce(ctx: Ctx, lang: UiLang): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const disabled = new Set(
-    (await db.select().from(schema.sources))
-      .filter((src) => src.enabled !== 1)
-      .map((src) => src.id),
-  );
-  // 候选两池：靠前分 + 最新各 60——只按分排新来源的帖永远
-  // 进不了前 60、永远译不上（仓库 c55b104）。
-  const byId = new Map<number, ThreadRow>();
-  for (const row of await db
-    .select()
-    .from(schema.threads)
-    .orderBy(desc(schema.threads.score), desc(schema.threads.lastPostTs))
-    .limit(60)) {
-    byId.set(row.bbsId, row);
-  }
-  for (const row of await db
-    .select()
-    .from(schema.threads)
-    .orderBy(desc(schema.threads.lastPostTs))
-    .limit(60)) {
-    byId.set(row.bbsId, row);
-  }
-  const candidates = [...byId.values()].filter(
-    (row) => !disabled.has(row.source),
-  );
-  // 卡片上看得见的外文先译（仓库 8a84148）：标题/主楼、推荐
-  // 页最高分楼、最新页最后一楼任一没译的排前面，只有中间
-  // 楼层没译的排后面；同档保持靠前分+最新的原有顺序。不然
-  // 信息流正摆着的那楼会被整串楼层的积压堵在队尾好几趟。
-  const rows: { row: ThreadRow; shown: boolean }[] = [];
-  for (const row of candidates) {
-    const postRows = await db
-      .select()
-      .from(schema.posts)
-      .where(eq(schema.posts.threadBbsId, row.bbsId));
-    const cachedOf = (post: (typeof postRows)[number]) =>
-      lang === "en" ? post.bodyEn : lang === "ja" ? post.bodyJa : post.bodyZh;
-    const untranslated = postRows.filter((post) =>
-      floorNeedsTranslation(post.body, cachedOf(post), lang),
-    );
-    const needTitle = threadNeedsTranslation(row, lang);
-    const needFetch = threadNeedsBodyFetch(row);
-    if (!needTitle && !needFetch && !untranslated.length) continue;
-    const best = postRows
-      .filter((post) => post.score !== null && post.body)
-      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.number - b.number)[0];
-    const shown =
-      needTitle ||
-      needFetch ||
-      untranslated.some(
-        (post) =>
-          post.number === row.postsCount ||
-          (best !== undefined && post.number === best.number),
-      );
-    // 只处理卡片上看得见的：中间楼没译不进巡帖队列。
-    if (shown) rows.push({ row, shown });
-  }
-  rows.sort((a, b) => Number(b.shown) - Number(a.shown));
-  const picked: ThreadRow[] = [];
-  for (const { row } of rows) {
-    if (picked.length >= TRANSLATE_BATCH_MAX) break;
-    const failedAt = Math.max(
-      Number((await loadSetting(ctx, `translate_failed:${row.bbsId}`)) ?? 0) || 0,
-      Number((await loadSetting(ctx, `body_fetch_failed:${row.bbsId}`)) ?? 0) || 0,
-    );
-    if (failedAt && Date.now() - failedAt < TRANSLATE_FAIL_COOLDOWN_MS) continue;
-    picked.push(row);
-  }
-  for (let i = 0; i < picked.length; i += 3) {
-    await Promise.all(
-      picked
-        .slice(i, i + 3)
-        .map((row) => translateThreadRow(ctx, row, { visibleOnly: true, quiet: true })),
-    );
   }
 }
 
@@ -2822,6 +2919,20 @@ async function hasFloorScores(ctx: Ctx, bbsId: number): Promise<boolean> {
   return rows.length > 0;
 }
 
+// 草稿状态进历史的写法（三处共用：本串历史、跨帖最近记录、
+// 旧聊检索）：已发的带短引用 thread/帖号#楼号，她下次聊起
+// 知道发在哪一楼，不靠帖子摘录里认楼；回复草稿认所在帖，
+// 新帖草稿认发出后的新帖号（没回写新帖号的旧行只写已发出，
+// 不拿讨论串号冒充）。未发的照旧带原始状态。
+type DiscussionRow = typeof schema.discussions.$inferSelect;
+function draftStatusLabel(r: DiscussionRow): string {
+  if (r.status !== "posted") return r.status ?? "";
+  const threadId = r.draftTitle ? r.postedThreadId : r.threadBbsId;
+  return r.postedNumber && threadId && threadId > 0
+    ? `已发出 thread/${threadId}#${r.postedNumber}`
+    : "已发出";
+}
+
 async function discussionDigest(
   ctx: Ctx,
   bbsId: number,
@@ -2844,7 +2955,7 @@ async function discussionDigest(
     // 按发生时间排：回填进历史的原评注 id 大但时间旧，要落在它
     // 当时所在的位置，不串到后来的聊天后面。
     .orderBy(asc(schema.discussions.createdAt), asc(schema.discussions.id));
-  // 评注不进聊天框、落在它覆盖的最后一楼下，但上下文照样带
+  // 评注不进聊天框、逐楼挂在各自楼下，但上下文照样带
   // （重评追加新版、原评注留原楼下），她顺着接话时记得自己评
   // 过什么、判断怎么变的。近 20 条里没有当前评注（聊得久了被
   // 挤出去）才在开头补一句当前版。
@@ -2859,12 +2970,13 @@ async function discussionDigest(
     ...opening,
     ...recent.map((r) => {
       const who = r.author === "user" ? deployment.userName : deployment.museName;
-      // 草稿带编号与状态：他在聊天里说不要这版/改这版，她才指得准。
+      // 草稿带编号与状态：他在聊天里说不要这版/改这版，她才指得准；
+      // 已发的带楼号短引用（draftStatusLabel）。
       const tag =
         r.kind === "draft"
           ? r.draftTitle
-            ? `（新帖草稿 #${r.id} · ${draftBoardName(r.draftBoard) ?? ""}版《${r.draftTitle}》· ${r.status ?? ""}）`
-            : `（草稿 #${r.id} · ${r.status ?? ""}）`
+            ? `（新帖草稿 #${r.id} · ${draftBoardName(r.draftBoard) ?? ""}版《${r.draftTitle}》· ${draftStatusLabel(r)}）`
+            : `（草稿 #${r.id} · ${draftStatusLabel(r)}）`
           : r.kind === "annotation"
             ? r.annotationFloor
               ? `（评注，挂在 #${r.annotationFloor} 楼下）`
@@ -2926,8 +3038,8 @@ async function recentChatBackground(ctx: Ctx, currentBbsId: number): Promise<str
     const tag =
       r.kind === "draft"
         ? r.draftTitle
-          ? `（新帖草稿《${r.draftTitle}》· ${r.status ?? ""}）`
-          : `（草稿 · ${r.status ?? ""}）`
+          ? `（新帖草稿《${r.draftTitle}》· ${draftStatusLabel(r)}）`
+          : `（草稿 · ${draftStatusLabel(r)}）`
         : "";
     return `[${where}] ${who}${tag}：${r.body.slice(0, 300)}`;
   });
@@ -2983,6 +3095,41 @@ async function loadConsensus(ctx: Ctx) {
   return rows.map((r) =>
     toConsensusItem(r, r.threadId === 0 ? "随处聊" : (titles.get(r.threadId) ?? "")),
   );
+}
+
+// 共识提炼顺带触发（2026-12-28 他定固定巡帖每四小时）：下拉
+// quick 落地（ingestPatrol）时若有已点头待提炼的共识、或记忆
+// 对账脏标记，顺带派一小趟只做共识（consensusDistillPrompt），
+// 不等四小时 full——点头的事不晾半天。full 落地也走这里：full
+// 本就在巡帖里做完共识，落地时通常已无积压、不派；巡帖里没
+// 做成或点头发生在巡帖途中，这里兜底补派。防叠派认
+// consensus_distill_requested_at 半小时窗：派了没回来不重复派，
+// 任务真失败半小时后下趟落地再补；积压清完删账，下次点头
+// 立刻能派。只派任务、不推页面失效，提炼回写照旧静默。
+const CONSENSUS_DISTILL_DEDUPE_MS = 30 * 60 * 1000;
+async function dispatchConsensusDistillIfPending(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const approved = await db
+    .select({ id: schema.consensus.id })
+    .from(schema.consensus)
+    .where(eq(schema.consensus.status, "approved"));
+  const dirty = (await loadSetting(ctx, CONSENSUS_MEMORY_DIRTY)) === "1";
+  if (!approved.length && !dirty) {
+    await deleteSetting(ctx, "consensus_distill_requested_at");
+    return;
+  }
+  const requestedAt =
+    Number((await loadSetting(ctx, "consensus_distill_requested_at")) ?? 0) || 0;
+  if (requestedAt && Date.now() - requestedAt < CONSENSUS_DISTILL_DEDUPE_MS) return;
+  await saveSetting(ctx, "consensus_distill_requested_at", String(Date.now()));
+  try {
+    const result = await ctx.agent.spawnTask(consensusDistillPrompt(), {
+      allowParallel: true,
+    });
+    if (!result.ok) await deleteSetting(ctx, "consensus_distill_requested_at");
+  } catch {
+    await deleteSetting(ctx, "consensus_distill_requested_at");
+  }
 }
 
 /**
@@ -3414,12 +3561,13 @@ async function approveDraftCore(
 
 // 评分三段（仓库 5c54d44 scoringStage/annotateThread）：①首次按
 // 标题/摘录启发式粗评（ingestPatrol 服务端算）；②完整楼层落地后
-// 整串正式评分（批注+理由+正式分+每楼分，推荐到楼：推荐卡片
-// 显示得分最高的那楼），不等他点开——巡帖读回整串、
+// 整串正式评分（逐楼评注+理由+正式分+每楼分，推荐到楼：推荐
+// 卡片显示得分最高的那楼），不等他点开——巡帖读回整串、
 // 拉楼任务回存整串时服务端另派一趟Muse；③正式评过之后新楼
 // 攒够一批（incrementalAnnotationDue 的门）才增量重评：只拿这一
-// 批新增楼层，一条评注覆盖整批、更新整串分并给新增楼打分——
-// 评注多楼一起评，不逐楼追加。formal_scored_floor:<id> 是正式
+// 批新增楼层，逐楼判断、评注拆开记到各自楼下（2026-12-29 他
+// 定，有价值的楼才评注、整篇无价值不写评注但照常打分），更新
+// 整串分并给新增楼打分。formal_scored_floor:<id> 是正式
 // 分覆盖到的楼号游标（settings 存，不加表列）：评完记当时最高楼，
 // 最高缓存楼超过游标才算有新增内容。楼层没缓存全（只拉了最后
 // 一楼）不进正式段，免得拿一楼当整串打分；不感兴趣/置顶不评；
@@ -3439,15 +3587,15 @@ async function formalScoredFloor(ctx: Ctx, bbsId: number): Promise<number | null
   return raw === null ? null : Number(raw) || 0;
 }
 
-// 增量评注攒楼门（他 2026-12-28 定：评注可以多楼一起评，不用
-// 那么复杂）。此前已评帖一有新楼就派增量重评，改写的评注逐条
-// 追加进聊天历史，热帖攒出一串高度重复的评注。现普通帖新楼先
-// 攒着：新增满 5 楼、或距上次正式评满 6 小时且有新楼，才派一
-// 次增量评注，一条覆盖这一批全部新增楼；没攒够不派、不追加，
-// 评分与每楼分随那一趟一起更新。收藏过、聊过、有未读引用、
-// 自己发过且有新回复的帖不攒——这些是他正盯着的，有新楼立即
-// 派，同样一条覆盖全部新增。阈值就这两个常量，可调：巡帖每
-// 半小时一趟，5 楼约是热帖一两趟巡帖的量，攒出一批够评的；
+// 增量评注攒楼门（他 2026-12-28 定攒批、2026-12-29 改逐楼评
+// 注）。此前已评帖一有新楼就派增量重评，改写的评注逐条追加，
+// 热帖攒出一串高度重复的评注。现普通帖新楼先攒着：新增满 5
+// 楼、或距上次正式评满 6 小时且有新楼，才派一次增量评注，这
+// 一批新增楼逐楼判断、评注拆开挂各自楼下；没攒够不派，评分
+// 与每楼分随那一趟一起更新。收藏过、聊过、有未读引用、自己
+// 发过且有新回复的帖不攒——这些是他正盯着的，有新楼立即派。
+// 阈值就这两个常量，可调：下拉
+// quick 与四小时定时都在带新楼，5 楼约是热帖一两趟的量，攒出一批够评的；
 // 6 小时兜慢帖，评注最迟半天跟上，普通帖一天至多评四次。
 const INCREMENTAL_ANNOTATE_MIN_NEW_FLOORS = 5;
 const INCREMENTAL_ANNOTATE_MAX_WAIT_MS = 6 * 60 * 60 * 1000;
@@ -3506,28 +3654,303 @@ async function incrementalAnnotationDue(
   return !lastScoredAt || Date.now() - lastScoredAt >= INCREMENTAL_ANNOTATE_MAX_WAIT_MS;
 }
 
-async function dispatchScoring(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
-  const key = `annotate_requested:${thread.bbsId}`;
-  const requestedAt = Number((await loadSetting(ctx, key)) ?? 0) || 0;
-  if (requestedAt && Date.now() - requestedAt < ANNOTATE_DEDUPE_MS) return false;
-  const cursor = (await formalScoredFloor(ctx, thread.bbsId)) ?? 0;
-  await saveSetting(ctx, key, String(Date.now()));
+// 评注落库核心（saveAnnotation 动作与整批正式评共用同一套
+// 守卫）：逐楼短评拆分记录到各自楼下、批总结挂该批最后一楼
+// 下，两层并存；重复落地不重复追加，游标与去重账一并推进，
+// 落地不推失效（理由见函数内注释）。规范形一帖一条：summary
+// 批总结（几楼到几楼的总结性评注，整批无价值可空）+
+// floorAnnotations 逐楼短评（有价值的楼才有条目；空数组=没
+// 有一楼值得短评）。两层都空照常打分、推进游标、记
+// formalScored，不反复派评。body 是旧单条形（在途任务/外部
+// 调用兼容），按批总结收、挂已缓存最高楼下。
+//
+// 单楼/批总结识别口径（2026-12-29 他截图问单贴显示）：批总结
+// 只认跨两楼以上的批——这一趟评的楼层跨度（evaluatedFromFloor
+// 之后到最高楼；整串评 from=0，增量评 from=游标，外部调用不传
+// 退回游标）≥2 楼，summary 才标 annotationSummary=1、界面在
+// 它前面画收束上文的淡线。这一批只有一楼时 summary 本质是那
+// 一楼的评注（模型还会写「这一批就 #N 楼一楼」），照常落地挂
+// 那楼下、标记清零，不带批总结的线；正文一字不动。
+async function saveAnnotationCore(
+  ctx: Ctx,
+  args: {
+    bbsId: number;
+    summary?: string;
+    body?: string;
+    floorAnnotations?: { number: number; body: string }[];
+    reason?: string;
+    score?: number;
+    floorScores?: { number: number; score: number }[];
+    /** 这一趟评的楼层起点（不含）：整串评 0、增量评游标。 */
+    evaluatedFromFloor?: number;
+  },
+): Promise<{ ok: boolean; saved: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const [thread] = await db
+    .select({
+      annotation: schema.threads.annotation,
+      formalScored: schema.threads.formalScored,
+      reason: schema.threads.reason,
+      score: schema.threads.score,
+    })
+    .from(schema.threads)
+    .where(eq(schema.threads.bbsId, args.bbsId));
+  if (!thread) return { ok: false, saved: false };
+  const cached = await db
+    .select({ number: schema.posts.number, score: schema.posts.score })
+    .from(schema.posts)
+    .where(eq(schema.posts.threadBbsId, args.bbsId));
+  const maxFloor = cached.reduce((m, p) => Math.max(m, p.number), 0);
+  const cursor = (await formalScoredFloor(ctx, args.bbsId)) ?? 0;
+  const wasScored = formallyScored(thread);
+  // 每楼分真有变化才算数：只认缓存里真有的楼，分数与已存
+  // 一样的不写。补每楼分（存量帖整串重评）游标已到最高楼
+  // 也要能落地，不被下面重复落地的守卫挡掉。
+  const cachedScore = new Map(cached.map((p) => [p.number, p.score]));
+  const floorChanges = (args.floorScores ?? []).filter(
+    (f) => cachedScore.has(f.number) && cachedScore.get(f.number) !== f.score,
+  );
+  const saveFloorScores = async () => {
+    for (const f of floorChanges) {
+      await db
+        .update(schema.posts)
+        .set({ score: f.score })
+        .where(
+          and(
+            eq(schema.posts.threadBbsId, args.bbsId),
+            eq(schema.posts.number, f.number),
+          ),
+        );
+    }
+  };
+  // 这一趟要追加的逐楼评注：只认缓存里真有的楼，一楼一条
+  // （同楼多条取第一条）；已正式评过的帖，某楼已有评注就不
+  // 再追加第二条（整串重评补每楼分时旧评注留在原楼下，增量
+  // 批的新楼本来就没有），同楼同文的重试同样挡掉。没正式评
+  // 过（首评，或薄正文评注作废后按全文重评）照常追加，旧行
+  // 留在原楼下不删。
+  const existingAnnotations = await db
+    .select({
+      annotationFloor: schema.discussions.annotationFloor,
+      body: schema.discussions.body,
+    })
+    .from(schema.discussions)
+    .where(
+      and(
+        eq(schema.discussions.threadBbsId, args.bbsId),
+        eq(schema.discussions.kind, "annotation"),
+      ),
+    )
+    .orderBy(asc(schema.discussions.id));
+  const annotatedFloors = new Set(
+    existingAnnotations
+      .map((r) => r.annotationFloor)
+      .filter((n): n is number => n !== null),
+  );
+  const seenFloors = new Set<number>();
+  const incoming: { number: number; body: string }[] = [];
+  if (args.floorAnnotations) {
+    for (const fa of [...args.floorAnnotations].sort((a, b) => a.number - b.number)) {
+      const body = fa.body.trim().slice(0, 500);
+      if (!body || !cachedScore.has(fa.number) || seenFloors.has(fa.number)) continue;
+      seenFloors.add(fa.number);
+      if (existingAnnotations.some((r) => r.annotationFloor === fa.number && r.body === body))
+        continue;
+      if (wasScored && annotatedFloors.has(fa.number)) continue;
+      incoming.push({ number: fa.number, body });
+    }
+  }
+  // 批总结：挂该批最后一楼（已缓存最高楼）下，与逐楼短评同
+  // 楼并存、排在短评后面。同文已在就不重复追加；已正式评过
+  // 且游标已到最高楼（补每楼分的整串重评，没有新的一批）不
+  // 再追加一条总结，旧总结留在原楼下。
+  const summaryText = (args.summary ?? args.body ?? "").trim().slice(0, 800);
+  const summaryToAppend =
+    summaryText &&
+    maxFloor > 0 &&
+    !existingAnnotations.some((r) => r.body === summaryText) &&
+    (!wasScored || maxFloor > cursor)
+      ? summaryText
+      : null;
+  const reasonChanged =
+    args.reason !== undefined && args.reason !== "" && args.reason !== thread.reason;
+  const scoreChanged = args.score !== undefined && args.score !== thread.score;
+  // 没有任何新东西（重复落地）：游标与攒楼时钟照常推进——
+  // 整篇无价值不写评注的那趟也走这里打分推进，不失效本帖，
+  // 正在读它的人什么都不用重画。每楼分有变化只存每楼分。
+  if (
+    wasScored &&
+    maxFloor <= cursor &&
+    floorChanges.length === 0 &&
+    incoming.length === 0 &&
+    !summaryToAppend &&
+    !reasonChanged &&
+    !scoreChanged
+  ) {
+    await saveSetting(ctx, `formal_scored_floor:${args.bbsId}`, String(maxFloor));
+    await saveSetting(ctx, `formal_scored_at:${args.bbsId}`, String(Date.now()));
+    await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
+    return { ok: true, saved: false };
+  }
+  // 逐楼短评各记一条 annotation 行、挂各自楼下，批总结随后
+  // 记一条挂该批最后一楼下，两层并存，不进聊天框；原评注留
+  // 在它那楼下不删。卡片评注（threads.annotation）认批总结，
+  // 没写总结才认这一批得分最高那楼的短评（同分取靠后那
+  // 楼），点卡片评注落到那条；这一批两层都没写（无价值）卡
+  // 片评注不动——首评无价值就一直空着，增量无价值留旧版。
+  const incomingScore = new Map(
+    (args.floorScores ?? []).map((f) => [f.number, f.score] as const),
+  );
+  let cardAnnotation: string | null = null;
+  let cardScore = -Infinity;
+  for (const fa of incoming) {
+    await db.insert(schema.discussions).values({
+      threadBbsId: args.bbsId,
+      author: "muse",
+      kind: "annotation",
+      body: fa.body,
+      annotationFloor: fa.number > 0 ? fa.number : null,
+      annotationSummary: 0,
+      createdAt: new Date(),
+    });
+    const floorScore = incomingScore.get(fa.number) ?? cachedScore.get(fa.number) ?? 0;
+    if (floorScore >= cardScore) {
+      cardScore = floorScore;
+      cardAnnotation = fa.body;
+    }
+  }
+  if (summaryToAppend) {
+    // 批跨度认批总结：跨两楼以上才标 1（界面画收束淡线）；
+    // 单楼一批的 summary 是那一楼的评注，标 0 与逐楼短评同款。
+    const batchSpan = maxFloor - (args.evaluatedFromFloor ?? cursor);
+    await db.insert(schema.discussions).values({
+      threadBbsId: args.bbsId,
+      author: "muse",
+      kind: "annotation",
+      body: summaryToAppend,
+      annotationFloor: maxFloor,
+      annotationSummary: batchSpan >= 2 ? 1 : 0,
+      createdAt: new Date(),
+    });
+    cardAnnotation = summaryToAppend;
+  }
+  await db
+    .update(schema.threads)
+    .set({
+      ...(cardAnnotation !== null && cardAnnotation !== thread.annotation
+        ? { annotation: cardAnnotation, annotationEn: null, annotationJa: null }
+        : {}),
+      formalScored: 1,
+      reason: args.reason || thread.reason,
+      score: args.score ?? thread.score,
+      scoredAt: new Date(),
+    })
+    .where(eq(schema.threads.bbsId, args.bbsId));
+  await saveFloorScores();
+  await saveSetting(ctx, `formal_scored_floor:${args.bbsId}`, String(maxFloor));
+  await saveSetting(ctx, `formal_scored_at:${args.bbsId}`, String(Date.now()));
+  await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
+  // 评注落地一律不推失效：后台评分从巡帖/补活/拉楼多条路
+  // 派发，一趟趟落地逐帖推本帖失效，正读这帖（或正停在信息
+  // 流、评注搭下一次重取回来）就被一波波惊动重画——他实况
+  // 「帖子页面停留久了就一直遇到」的主线之一。评注是后台
+  // 慢慢做的东西，不是他正等的：帖子页开着时界面按派发账
+  // 慢轮询带回、挂各自楼下不推阅读位置，没开就静默落库、
+  // 下次进帖摆在各楼下；分数/理由/每楼分回「推荐」/下拉
+  // 整表生效时按正式分重排（仓库 105d248），都不靠这里推。
+  return {
+    ok: true,
+    saved:
+      incoming.length > 0 ||
+      Boolean(summaryToAppend) ||
+      floorChanges.length > 0 ||
+      reasonChanged ||
+      scoreChanged ||
+      !wasScored,
+  };
+}
+
+// 整批正式评的返回形状：一批至多六篇一次调用、一次返回全部
+// （他 2026-12-28 定），一帖一条、内含批总结 summary 与逐楼
+// 短评 floorAnnotations（2026-12-29 他定规范化两层并存：有
+// 价值的楼才有短评条目，整批无价值总结空串、短评空数组，
+// 理由/分数照常），服务端校验后拆分记录到各楼下、总结挂该
+// 批最后一楼下一次落库，不逐篇评完存一帖再评下一篇。
+// 分数口径与 saveAnnotation 一致（0-100），落库前服务端再钳
+// 一遍、只认这一批派出的帖号。
+const annotateBatchResultSchema = z.object({
+  items: z.array(
+    z.object({
+      bbsId: z.number(),
+      summary: z.string(),
+      floorAnnotations: z.array(
+        z.object({ number: z.number(), body: z.string() }),
+      ),
+      reason: z.string(),
+      score: z.number(),
+      floorScores: z.array(
+        z.object({ number: z.number(), score: z.number() }),
+      ),
+    }),
+  ),
+});
+
+// 跑一整批正式评：画像、共识、评法只带一份（annotateBatchPrompt），
+// 一次 inference 调用返回全部篇，逐条走 saveAnnotationCore 一次
+// 落完（守卫、逐楼拆分、静默落地同一套）。整批
+// 调用失败或返回缺篇：已落的账已清、不重复；没落的把去重账
+// 回拨到「再过一个 pending 窗口可补派」——下趟巡帖/补活自然
+// 再挑中（评注没落地、游标没推进），又不至于失败后每次打开
+// 信息流都立刻重跑一整批。脱钩跑（dispatchScoringBatch 不等
+// 它）：调用方多是界面踢一脚或巡帖落地，评注慢慢做不挡任何
+// 人；进程没留住这趟也只是缺篇，下趟补派。
+async function runScoringBatch(ctx: Ctx, fresh: ThreadRow[]): Promise<void> {
+  const wanted = new Set(fresh.map((thread) => thread.bbsId));
+  const landed = new Set<number>();
   try {
     const profile = await loadProfile(ctx);
-    // 增量只认「正式评过且每楼分齐了」：推荐到楼上线前评过的
-    // 存量帖没有每楼分，整串重评一趟补齐（批注/理由/整串分
-    // 一并按整串判断），之后的新楼才只评新增楼。
-    const incremental =
-      thread.annotation && (await hasFloorScores(ctx, thread.bbsId))
-        ? {
-            cursor,
-            priorAnnotation: thread.annotation,
-            priorReason: thread.reason ?? "",
-            priorScore: thread.score,
-          }
-        : null;
-    const result = await ctx.agent.spawnTask(
-      annotatePrompt({
+    const items = [];
+    // 每篇这一趟评的楼层起点：整串评 0、增量评游标，落地时
+    // 按跨度认单楼/批总结（saveAnnotationCore）。
+    const evaluatedFrom = new Map<number, number>();
+    for (const thread of fresh) {
+      const cursor = (await formalScoredFloor(ctx, thread.bbsId)) ?? 0;
+      // 增量只认「正式评过且每楼分齐了」：推荐到楼上线前评过的
+      // 存量帖没有每楼分，整串重评一趟补齐（逐楼评注/理由/整
+      // 串分一并按整串判断），之后的新楼才只评新增楼。正式评
+      // 过但整篇无价值没写评注的同样走增量，旧评注为空。
+      let incremental = null;
+      if (formallyScored(thread) && (await hasFloorScores(ctx, thread.bbsId))) {
+        const db = ctx.db<typeof schema>();
+        const priorRows = await db
+          .select({
+            annotationFloor: schema.discussions.annotationFloor,
+            body: schema.discussions.body,
+          })
+          .from(schema.discussions)
+          .where(
+            and(
+              eq(schema.discussions.threadBbsId, thread.bbsId),
+              eq(schema.discussions.kind, "annotation"),
+            ),
+          )
+          .orderBy(desc(schema.discussions.id))
+          .limit(8);
+        incremental = {
+          cursor,
+          priorAnnotations: priorRows
+            .reverse()
+            .map((r) =>
+              r.annotationFloor
+                ? `#${r.annotationFloor} 楼：${r.body.slice(0, 200)}`
+                : r.body.slice(0, 200),
+            )
+            .join("\n"),
+          priorReason: thread.reason ?? "",
+          priorScore: thread.score,
+        };
+      }
+      items.push({
         bbsId: thread.bbsId,
         title: thread.titleZh ?? thread.title,
         sourceName:
@@ -3540,20 +3963,88 @@ async function dispatchScoring(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
         ch25Forum: thread.source.startsWith("25ch"),
         searchInstruction: await searchInstructionOf(ctx, thread),
         threadDigest: await scoringDigest(ctx, thread.bbsId, incremental ? cursor : 0),
+        incremental,
+      });
+      evaluatedFrom.set(thread.bbsId, incremental ? cursor : 0);
+    }
+    const out = await ctx.inference.complete(
+      annotateBatchPrompt({
+        items,
         profile: profile.length
           ? profile.map((item) => `- [${item.kind} w${item.weight}] ${item.text}`).join("\n")
           : "（还没有画像）",
         consensus: await distilledConsensusText(ctx),
-        incremental,
       }),
-      { allowParallel: true },
+      { schema: annotateBatchResultSchema, timeout_secs: 600 },
     );
-    if (!result.ok) await deleteSetting(ctx, key);
-    return result.ok;
+    const clampScore = (n: number) =>
+      Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : undefined;
+    for (const item of out.items) {
+      const bbsId = Math.trunc(item.bbsId);
+      if (!wanted.has(bbsId) || landed.has(bbsId)) continue;
+      // 整批无价值 summary 空串、floorAnnotations 空数组也照
+      // 常落地：打分、推进游标、记正式评过，不因为没评注就当
+      // 缺篇反复补派。
+      await saveAnnotationCore(ctx, {
+        bbsId,
+        summary: item.summary.trim().slice(0, 800) || undefined,
+        floorAnnotations: item.floorAnnotations
+          .slice(0, 200)
+          .map((fa) => ({
+            number: Math.trunc(fa.number),
+            body: fa.body.trim().slice(0, 500),
+          }))
+          .filter((fa) => fa.number >= 1 && fa.body),
+        reason: item.reason.trim().slice(0, 300) || undefined,
+        score: clampScore(item.score),
+        floorScores: item.floorScores
+          .slice(0, 1000)
+          .map((f) => ({ number: Math.trunc(f.number), score: clampScore(f.score) ?? 0 }))
+          .filter((f) => f.number >= 1),
+        evaluatedFromFloor: evaluatedFrom.get(bbsId),
+      });
+      landed.add(bbsId);
+    }
   } catch {
-    await deleteSetting(ctx, key);
-    return false;
+    // 整批失败走下面的缺篇兜底，不把错误抛给踢这一脚的人。
   }
+  const retryAt = String(Date.now() - (ANNOTATE_DEDUPE_MS - ANNOTATE_PENDING_MS));
+  for (const thread of fresh) {
+    if (landed.has(thread.bbsId)) continue;
+    await saveSetting(ctx, `annotate_requested:${thread.bbsId}`, retryAt).catch(
+      () => {},
+    );
+  }
+}
+
+// 一批并一趟派正式评：至多 SCORING_BATCH_MAX 篇合并一次调用
+// （runScoringBatch），去重账仍逐帖记——派发前逐帖查 30 分钟
+// 窗口、窗口内的不进这一批；记账后脱钩跑、立即返回派出的
+// 帖号，pending 口径不变（界面慢轮询等评注挂到楼下）。
+async function dispatchScoringBatch(
+  ctx: Ctx,
+  threads: ThreadRow[],
+): Promise<number[]> {
+  const fresh: ThreadRow[] = [];
+  for (const thread of threads.slice(0, SCORING_BATCH_MAX)) {
+    const requestedAt =
+      Number((await loadSetting(ctx, `annotate_requested:${thread.bbsId}`)) ?? 0) || 0;
+    if (requestedAt && Date.now() - requestedAt < ANNOTATE_DEDUPE_MS) continue;
+    fresh.push(thread);
+  }
+  if (!fresh.length) return [];
+  const now = String(Date.now());
+  for (const thread of fresh) {
+    await saveSetting(ctx, `annotate_requested:${thread.bbsId}`, now);
+  }
+  void runScoringBatch(ctx, fresh).catch(() => {});
+  return fresh.map((thread) => thread.bbsId);
+}
+
+// 单篇派发（点开帖子兜底 maybeAnnotate）：同一条批派发路，
+// 这一批只有一篇。
+async function dispatchScoring(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
+  return (await dispatchScoringBatch(ctx, [thread])).length > 0;
 }
 
 // 楼层刚落地的帖里挑该进第二/三段的派评分：缓存楼数齐了总楼数
@@ -3594,7 +4085,7 @@ async function dispatchScoringCandidates(ctx: Ctx, bbsIds: number[]): Promise<vo
       ? entry.maxFloor >= row.postsCount && entry.count >= 1
       : entry.count >= row.postsCount;
     if (!complete) continue;
-    if (!row.annotation) {
+    if (!formallyScored(row)) {
       candidates.push(row);
     } else {
       const cursor = await formalScoredFloor(ctx, row.bbsId);
@@ -3618,16 +4109,16 @@ async function dispatchScoringCandidates(ctx: Ctx, bbsIds: number[]): Promise<vo
         candidates.push(row);
       }
       // 新楼没攒够的普通帖这趟不派：游标不动，下趟巡帖/补活
-      // 再看，攒满一批一条评注覆盖。
+      // 再看，攒满一批逐楼评注。
     }
   }
   candidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-  await Promise.all(candidates.slice(0, SCORING_BATCH_MAX).map((row) => dispatchScoring(ctx, row)));
+  await dispatchScoringBatch(ctx, candidates);
 }
 
 // 他点进帖子时的兜底：楼层已齐但还没正式评（或评过之后新楼攒够一批、
 // 或评过但没有每楼分要补）就派，pending 供帖子页开着时轮询带回
-// 评注挂到末尾楼下；楼层没齐不派——拉楼落地时 dispatchScoringCandidates
+// 逐楼评注挂各自楼下；楼层没齐不派——拉楼落地时 dispatchScoringCandidates
 // 会派。只认主人打开时派，访客和 agent 任务调 getThread 不触发。
 // getThread 只读这个状态、不派发（仓库 3b9b68d 先显示后台慢慢
 // 做）：以前读帖轮询里 await 派发评分任务，查新楼落地那一轮
@@ -3651,7 +4142,7 @@ async function annotationState(
   ) {
     return { pending: false, needed: false };
   }
-  if (!thread.annotation) return { pending: false, needed: true };
+  if (!formallyScored(thread)) return { pending: false, needed: true };
   const cursor = await formalScoredFloor(ctx, thread.bbsId);
   if (cursor === null || thread.postsCount <= cursor) {
     return { pending: false, needed: false };
@@ -3666,16 +4157,16 @@ async function annotationState(
   };
 }
 
-// 后台补活：正式评派发 + 翻译积压。同步/换语言落地后踢一脚
-// 不等它（界面另调 backgroundCatchUp 动作兜底，进程没留住这
-// 趟也不丢——下次打开/巡帖还会补）。评注与翻译都慢慢做，
-// 不挡任何人看新楼。
+// 后台补活：只派正式评（一批至多六篇合并一次调用整批返回）。同步落地
+// 后踢一脚不等它（界面另调 backgroundCatchUp 动作兜底，进程
+// 没留住这趟也不丢——下次打开/巡帖还会补）。翻译不自动做
+// （他 2026-12-28 定）：没译的停原文摆翻译钮，点哪楼译哪楼，
+// 补活不再扫翻译积压。评注慢慢做，不挡任何人看新楼。
 async function backgroundCatchUp(
   ctx: Ctx,
   threadIds: number[],
-  opts: { translate?: boolean } = {},
 ): Promise<void> {
-  // 翻译积压开扫前先修存量 base64，免得把乱码当英文译一遍。
+  // 先修存量 base64，免得把乱码当正文评/显示。
   await repairBbsBase64(ctx);
   const db = ctx.db<typeof schema>();
   const ids = threadIds.length
@@ -3687,7 +4178,6 @@ async function backgroundCatchUp(
         .limit(60)
       ).map((r) => r.bbsId);
   await dispatchScoringCandidates(ctx, ids).catch(() => {});
-  if (opts.translate !== false) await translateBacklog(ctx).catch(() => []);
 }
 
 async function maybeAnnotate(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
@@ -3700,7 +4190,7 @@ async function maybeAnnotate(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
     if (age < ANNOTATE_DEDUPE_MS) return false;
   }
   if (!thread.postsCount || thread.postsSyncedCount < thread.postsCount) return false;
-  if (thread.annotation) {
+  if (formallyScored(thread)) {
     const cursor = await formalScoredFloor(ctx, thread.bbsId);
     if (cursor === null) {
       // 三段评分上线前评过的帖没有游标：记到当前楼数，之后的新楼
@@ -3709,8 +4199,8 @@ async function maybeAnnotate(ctx: Ctx, thread: ThreadRow): Promise<boolean> {
       await saveSetting(ctx, `formal_scored_floor:${thread.bbsId}`, String(thread.postsCount));
       if (await hasFloorScores(ctx, thread.bbsId)) return false;
     } else if (await hasFloorScores(ctx, thread.bbsId)) {
-      // 增量段认攒楼门：新楼没攒够点开也不派，攒满一批再一条
-      // 评注覆盖；收藏/聊过/未读引用/自己帖新回复在门里放行。
+      // 增量段认攒楼门：新楼没攒够点开也不派，攒满一批再逐
+      // 楼评注；收藏/聊过/未读引用/自己帖新回复在门里放行。
       if (
         thread.postsCount <= cursor ||
         !(await incrementalAnnotationDue(ctx, thread, cursor, thread.postsCount))
@@ -4237,9 +4727,13 @@ export const Actions = {
           draftBoardName: z.string().nullable(),
           draftTitle: z.string().nullable(),
           postedThreadId: z.number().nullable(),
-          // 评注锚点楼号（kind=annotation）：评注摆在它覆盖的
-          // 最后一楼下，不进聊天历史；其余行为 null。
+          // 评注楼号（kind=annotation）：评注摆在它评的那一楼
+          // 下面，不进聊天历史；其余行为 null。
           annotationFloor: z.number().nullable(),
+          // 批总结标记（kind=annotation）：true 是几楼到几楼的
+          // 总结性评注，界面在它前面加横线区隔、框体与逐楼
+          // 短评拉开；逐楼短评与非评注行为 false。
+          annotationSummary: z.boolean(),
           // 双系统多条气泡：同一轮 turnId、moreComing 表示后面
           // 还有补条，界面等待态保持到末条落地或超时。
           turnId: z.string().nullable(),
@@ -4248,7 +4742,7 @@ export const Actions = {
         }),
       ),
       // 评注在后台生成中（仓库 a532bdc）：客户端据此轮询，写好
-      // 就落在它覆盖的最后一楼下，首页卡片下次也有。
+      // 就逐楼挂在各自楼下，首页卡片下次也有。
       annotationPending: z.boolean(),
       // 还没派评注、该派了：界面显示完帖子单独调 requestAnnotation，
       // 读帖本身不派发、不等派发（先显示，评注后台慢慢做）。
@@ -4306,6 +4800,7 @@ export const Actions = {
             draftTitle: r.draftTitle,
             postedThreadId: r.postedThreadId,
             annotationFloor: r.annotationFloor,
+            annotationSummary: r.annotationSummary === 1,
             turnId: r.turnId,
             moreComing: r.moreComing === 1,
             createdAt: r.createdAt.getTime(),
@@ -4434,6 +4929,7 @@ export const Actions = {
           draftTitle: r.draftTitle,
           postedThreadId: r.postedThreadId,
           annotationFloor: r.annotationFloor,
+          annotationSummary: r.annotationSummary === 1,
           turnId: r.turnId,
           moreComing: r.moreComing === 1,
           createdAt: r.createdAt.getTime(),
@@ -4467,15 +4963,14 @@ export const Actions = {
   }),
 
   setUiLanguage: defineAction({
-    description: "切换界面语言（中文/英文/日语）：界面文案随之切换，帖子标题、正文、楼层与批注自动译成所选语言（按语言缓存，原文可切回）；换语言立即生效、内容先显示，翻译后台补，其余点开或巡帖补。",
+    description: "切换界面语言（中文/英文/日语）：界面文案随之切换；内容不自动翻译，已有译文按所选语言显示、没译的停原文摆翻译钮，点了才译那一楼（按语言缓存，原文可切回）。换语言立即生效。",
     request: z.object({ language: z.enum(["zh", "en", "ja"]) }),
     response: z.object({ language: z.enum(["zh", "en", "ja"]) }),
     async handler(ctx, args) {
       await saveSetting(ctx, "ui_language", args.language);
       invalidateQueries(ctx, feedKey);
-      // 换语言立即生效、内容先按原文/已有译文显示，翻译后台补
-      // （界面另调 backgroundCatchUp 兜底），不等译完才回。
-      void translateBacklog(ctx).catch(() => []);
+      // 换语言立即生效；翻译不自动做（他 2026-12-28 定），
+      // 没译的内容停原文摆翻译钮，他点了才译那一楼。
       return { language: args.language };
     },
   }),
@@ -4549,7 +5044,7 @@ export const Actions = {
   }),
 
   requestAnnotation: defineAction({
-    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）才派增量重评，一条评注覆盖整批新增楼，没攒够不派。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
+    description: "帖子显示完之后界面单独调：楼层已齐但还没正式评就后台派Muse正式评分；评过之后新楼攒够一批（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）才派增量重评，逐楼评注拆开挂各自楼下，没攒够不派。读帖（getThread）本身不派发，先显示、评注后台慢慢做；30 分钟内同帖只派一趟。",
     request: z.object({ bbsId: z.number().int().min(1) }),
     response: z.object({ dispatched: z.boolean() }),
     async handler(ctx, args) {
@@ -4564,13 +5059,13 @@ export const Actions = {
   }),
 
   backgroundCatchUp: defineAction({
-    description: "后台补活：给最近落地的帖派正式评注、把没译的内容译成所选语言。界面在信息流显示完/巡帖回来/换语言后调，不挡看帖；同步落地时服务端也会踢一脚，这里是兜底。threadIds 省略时扫最近 60 帖。",
+    description: "后台补活：给最近落地的帖派正式评注（一批至多六篇合并一次调用、整批一次返回落库）。界面在信息流显示完/巡帖回来后调，不挡看帖；同步落地时服务端也会踢一脚，这里是兜底。翻译不自动做，页面翻译钮点哪楼译哪楼。threadIds 省略时扫最近 60 帖。",
     request: z.object({
       threadIds: z.array(z.number().int().min(1)).max(60).optional(),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      // 只认主人界面踢的这一脚：补活会派评注任务、调翻译模型，
+      // 只认主人界面踢的这一脚：补活会派评注任务，
       // 访客/外部调用不触发（同 requestAnnotation 的主人闸）。
       if (!isOwnerCall(ctx)) return { ok: false };
       await backgroundCatchUp(ctx, args.threadIds ?? []);
@@ -4579,10 +5074,20 @@ export const Actions = {
   }),
 
   saveAnnotation: defineAction({
-    description: "Muse后台写好的评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即），一条评注覆盖整批新增楼并更新分数；正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到具体某楼带 #N 楼（界面渲染成可点跳楼，方便定位），评整串不指具体楼可不带。评注不进聊天历史，落在它覆盖的那批楼的最后一楼下（整串正式评是当时最后一楼、增量评是这一批新增的最后一楼，服务端按已缓存最高楼记锚点）：重评改了评注就追加新的一条挂新锚点，原评注留在它那楼下不删，threads 只存当前版供卡片显示。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂到末尾楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
+    description: "Muse后台写好的逐楼评注、正经推荐理由与正式打分（0-100）送回空间缓存（评分三段，仓库 5c54d44）：完整楼层落地后整串正式评，正式评过之后新楼攒够一批才增量重评（新增满 5 楼、或距上次正式评满 6 小时，收藏/聊过/未读引用/自己帖新回复立即）。评注规范形两层并存：一帖一条，summary 是批总结（几楼到几楼的总结性评注，挂该批最后一楼下），floorAnnotations 是逐楼短评（每条 number 楼号+body 评注，服务端拆分记录到相应楼下显示）；有价值的楼才写短评（值得回、值得细读、有新判断），整批无价值 summary 传空串、floorAnnotations 传空数组，理由与分数照常落地、游标照常推进，不反复派评。这一批只有一楼时不另写批总结，判断并进那一楼的逐楼评注；服务端按这一趟评的楼层跨度认批总结，跨两楼以上才标批总结（界面画收束淡线），单楼一批送来的 summary 按那一楼的评注落地、不带线。正式评同时给每楼打分（floorScores 每楼一条 number+score 0-100，增量只带这一批新增楼，推荐卡片显示得分最高的那楼）；没有新增内容、每楼分也没变不重复覆盖。评注/理由提到别的楼带 #N 楼（界面渲染成可点跳楼），评注正文不用自报楼号。评注不进聊天历史，逐楼短评挂各自楼下、批总结挂该批最后一楼下，原评注留在它那楼下不删，threads 只存批总结（没写总结时存得分最高那楼的短评）供卡片显示。body 是旧单条形兼容（按批总结收），新调用用 summary+floorAnnotations。落地不推页面失效（后台慢慢做，不惊动正在看的页面）：帖子页开着时界面慢轮询带回、挂各自楼下不推走阅读位置，锚点在已显示楼层中间的等下次整份生效（拉新楼/重进）再摆上，回「推荐」或下拉时才按正式分重排、卡片换最高分楼。",
     request: z.object({
       bbsId: z.number().int().min(1),
-      body: z.string().trim().min(1).max(500),
+      summary: z.string().trim().max(800).optional(),
+      floorAnnotations: z
+        .array(
+          z.object({
+            number: z.number().int().min(1),
+            body: z.string().trim().min(1).max(500),
+          }),
+        )
+        .max(200)
+        .optional(),
+      body: z.string().trim().min(1).max(500).optional(),
       reason: z.string().trim().max(300).optional(),
       score: z.number().min(0).max(100).optional(),
       floorScores: z
@@ -4597,133 +5102,7 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), saved: z.boolean() }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [thread] = await db
-        .select({
-          annotation: schema.threads.annotation,
-          reason: schema.threads.reason,
-          score: schema.threads.score,
-        })
-        .from(schema.threads)
-        .where(eq(schema.threads.bbsId, args.bbsId));
-      if (!thread) return { ok: false, saved: false };
-      const cached = await db
-        .select({ number: schema.posts.number, score: schema.posts.score })
-        .from(schema.posts)
-        .where(eq(schema.posts.threadBbsId, args.bbsId));
-      const maxFloor = cached.reduce((m, p) => Math.max(m, p.number), 0);
-      const cursor = (await formalScoredFloor(ctx, args.bbsId)) ?? 0;
-      // 每楼分真有变化才算数：只认缓存里真有的楼，分数与已存
-      // 一样的不写。补每楼分（存量帖整串重评）游标已到最高楼
-      // 也要能落地，不被下面重复落地的守卫挡掉。
-      const cachedScore = new Map(cached.map((p) => [p.number, p.score]));
-      const floorChanges = (args.floorScores ?? []).filter(
-        (f) => cachedScore.has(f.number) && cachedScore.get(f.number) !== f.score,
-      );
-      const saveFloorScores = async () => {
-        for (const f of floorChanges) {
-          await db
-            .update(schema.posts)
-            .set({ score: f.score })
-            .where(
-              and(
-                eq(schema.posts.threadBbsId, args.bbsId),
-                eq(schema.posts.number, f.number),
-              ),
-            );
-        }
-      };
-      // 增量重评才覆盖已有评注：最高缓存楼超过正式分游标说明有
-      // 新增内容；没超过且每楼分也没变是重复落地，不覆盖、
-      // 不失效重渲。
-      if (thread.annotation && maxFloor <= cursor && floorChanges.length === 0) {
-        await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
-        return { ok: true, saved: false };
-      }
-      // 评注/理由/整串分与已存的一字不差（重复落地）：每楼分有
-      // 变化只存每楼分、推进游标；都没变只推进游标，不失效
-      // 本帖，正在读它的人什么都不用重画。
-      if (
-        thread.annotation === args.body &&
-        (args.reason === undefined || args.reason === "" || args.reason === thread.reason) &&
-        (args.score === undefined || args.score === thread.score)
-      ) {
-        await saveFloorScores();
-        await saveSetting(ctx, `formal_scored_floor:${args.bbsId}`, String(maxFloor));
-        // 评注原样带回也算这一批评过了：攒楼的 6 小时从这趟起算。
-        await saveSetting(ctx, `formal_scored_at:${args.bbsId}`, String(Date.now()));
-        await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
-        // 只补了每楼分：getThread 不带每楼分、评注也没追加，帖子页
-        // 没有任何可见变化，不失效——以前这里失效本帖，正式评落地
-        // 就让正在读的帖子页多重取重渲一遍（最新页进帖后整串拉楼、
-        // 正式评接连落地，隔几秒重画一次的一环）。每楼分回推荐页
-        // 时按既有刷新生效。
-        return { ok: true, saved: floorChanges.length > 0 };
-      }
-      // 评注落楼下：新版（或首版）追加一条 annotation 行，锚点
-      // 是这一批覆盖的最后一楼（已缓存最高楼 maxFloor，游标也
-      // 推进到这里），界面摆在那楼下面、不进聊天框；原评注留
-      // 在它那楼下不删，threads.annotation 只换成当前版供卡片
-      // 与下次增量重评对照。评注没改（只变分数/理由）不重复追
-      // 加；上次追加成功但更新没落地的重试，尾巴已是这一版也
-      // 不重复追加（锚点缺失的旧行顺手补上）。
-      let annotationAppended = false;
-      if (thread.annotation !== args.body) {
-        const [lastAnnotation] = await db
-          .select({
-            id: schema.discussions.id,
-            body: schema.discussions.body,
-            annotationFloor: schema.discussions.annotationFloor,
-          })
-          .from(schema.discussions)
-          .where(
-            and(
-              eq(schema.discussions.threadBbsId, args.bbsId),
-              eq(schema.discussions.kind, "annotation"),
-            ),
-          )
-          .orderBy(desc(schema.discussions.id))
-          .limit(1);
-        if (lastAnnotation?.body !== args.body) {
-          await db.insert(schema.discussions).values({
-            threadBbsId: args.bbsId,
-            author: "muse",
-            kind: "annotation",
-            body: args.body,
-            annotationFloor: maxFloor > 0 ? maxFloor : null,
-            createdAt: new Date(),
-          });
-          annotationAppended = true;
-        } else if (lastAnnotation && !lastAnnotation.annotationFloor && maxFloor > 0) {
-          await db
-            .update(schema.discussions)
-            .set({ annotationFloor: maxFloor })
-            .where(eq(schema.discussions.id, lastAnnotation.id));
-        }
-      }
-      await db
-        .update(schema.threads)
-        .set({
-          annotation: args.body,
-          reason: args.reason || thread.reason,
-          score: args.score ?? thread.score,
-          scoredAt: new Date(),
-        })
-        .where(eq(schema.threads.bbsId, args.bbsId));
-      await saveFloorScores();
-      await saveSetting(ctx, `formal_scored_floor:${args.bbsId}`, String(maxFloor));
-      await saveSetting(ctx, `formal_scored_at:${args.bbsId}`, String(Date.now()));
-      await deleteSetting(ctx, `annotate_requested:${args.bbsId}`);
-      // 评注落地一律不推失效：后台评分从巡帖/补活/拉楼多条路
-      // 派发，一趟趟落地逐帖推本帖失效，正读这帖（或正停在信息
-      // 流、评注搭下一次重取回来）就被一波波惊动重画——他实况
-      // 「帖子页面停留久了就一直遇到」的主线之一。评注是后台
-      // 慢慢做的东西，不是他正等的：帖子页开着时界面按派发账
-      // 慢轮询带回、挂末尾楼下不推阅读位置，没开就静默落库、
-      // 下次进帖摆在锚点楼下；分数/理由/每楼分回「推荐」/下拉
-      // 整表生效时按正式分重排（仓库 105d248），都不靠这里推。
-      void annotationAppended;
-      return { ok: true, saved: true };
+      return saveAnnotationCore(ctx, args);
     },
   }),
 
@@ -4756,7 +5135,7 @@ export const Actions = {
   }),
 
   refreshPatrol: defineAction({
-    description: "请Muse本人巡帖（页面巡帖禁掉期间只放行两趟：每半小时定时那趟无参调用，和信息流下拉触发的后台同步 mode=quick+background=true——下拉先读本地库摆新帖，这趟在后台跑、落地只落库不推页面，下次下拉/切页签带出来；其余带 mode/force/forceProfile 的页面调用一律不派；帖子拉新楼走 refreshThreadFloors，不受影响），分两档：mode=quick 拉最新列表送回，并把有新楼/新帖/最后一楼没缓存的帖子最后一楼拉回来缓存（下拉触发节流 10 分钟：10 分钟内反复下拉只读本地库不重复派，上一趟巡帖还在跑时也不叠派；force=true 且服务端核实真有最后一楼没缓存时不等节流立即派，最新页卡片显示「最后一楼还没拉回来」时界面走这个，禁掉期间不派；新帖进「最新」且卡片显示最后一楼，服务端按标题粗评进「推荐」）；mode=full（默认，每半小时定时；手动巡帖钮禁掉期间不派）再加通知/我的、画像/共识提炼、背景文件（saveBackground：记忆全文、近况提要、对齐/性格/身份设定原文/规矩/共识/专题/目标拼成一份）并读新帖楼层缓存（整串上限 10 条，其余有新楼的只拉最后一楼）。巡帖本身不逐帖调模型：先服务端按标题粗评，完整楼层落地后另派整串正式评分，评过之后新楼攒够一批（满 5 楼或满 6 小时，急信号立即）才增量重评，一条评注覆盖整批。",
+    description: "请Muse本人巡帖（页面巡帖禁掉期间只放行两趟：每四小时定时那趟无参调用，和信息流下拉触发的后台同步 mode=quick+background=true——下拉先读本地库摆新帖，这趟在后台跑、落地只落库不推页面，下次下拉/切页签带出来；其余带 mode/force/forceProfile 的页面调用一律不派；帖子拉新楼走 refreshThreadFloors，不受影响），分两档：mode=quick 拉最新列表送回，把有新楼/新帖/最后一楼没缓存的帖子最后一楼拉回来缓存，并带通知与「我的」的增量（服务端把已知通知号、已知我的帖塞进指令，只送新的和 reactions 变了的，旧的不重送；下拉触发节流 10 分钟：10 分钟内反复下拉只读本地库不重复派，上一趟巡帖还在跑时也不叠派；force=true 且服务端核实真有最后一楼没缓存时不等节流立即派，最新页卡片显示「最后一楼还没拉回来」时界面走这个，禁掉期间不派；新帖进「最新」且卡片显示最后一楼，服务端按标题粗评进「推荐」；quick 落地时若有已点头待提炼的共识或记忆对账脏标记，服务端顺带另派一小趟只做共识提炼，不等定时）；mode=full（默认，每四小时定时兜底；手动巡帖钮禁掉期间不派）再加通知/我的全量对账、画像/共识提炼并读新帖楼层缓存（整串上限 10 条，其余有新楼的只拉最后一楼）；背景文件不在巡帖里——它由唯一的同步任务拼好整份调 saveBackground 送入（与午夜星回同一份），巡帖不拼背景。上一趟 full 还在跑（派发后 25 分钟内未落地）不叠派。巡帖本身不逐帖调模型：先服务端按标题粗评，完整楼层落地后另派整串正式评分，评过之后新楼攒够一批（满 5 楼或满 6 小时，急信号立即）才增量重评，逐楼评注拆开挂各自楼下。",
     request: z.object({
       mode: z.enum(["quick", "full"]).optional(),
       forceProfile: z.boolean().optional(),
@@ -4818,6 +5197,8 @@ export const Actions = {
       // 核实最近帖里真有最后一楼没缓存，才绕过 10 分钟节流立即派
       // （仓库 db230b6）；正在巡的那趟本就会把缺楼拉回来，不叠派。
       let quickKnown = "";
+      let quickKnownNotifications = "";
+      let quickKnownMyPosts = "";
       let quickMissing = false;
       if (mode === "quick") {
         const db = ctx.db<typeof schema>();
@@ -4835,6 +5216,21 @@ export const Actions = {
               `${t.bbsId}:${t.postsCount}${(t.postsCount > 1 || (t.postsCount === 1 && !t.excerpt)) && !cached.has(t.bbsId) ? "!" : ""}`,
           )
           .join(" ");
+        // 通知/我的增量清单（2026-12-28 并入 quick）：已知通知号与
+        // 已知我的帖（帖号:楼号:reactions）塞进指令，她只送新的、
+        // reactions 变了的，旧的不逐字转写。各取最近 60 条（与
+        // ingestPatrol 单趟上限一致，接口返回的也是最近一批）；
+        // 漏送的四小时 full 全量对账补回。
+        quickKnownNotifications = (await db.select().from(schema.notifications))
+          .sort((a, b) => b.timeTs - a.timeTs || b.bbsId - a.bbsId)
+          .slice(0, 60)
+          .map((n) => String(n.bbsId))
+          .join(" ");
+        quickKnownMyPosts = (await db.select().from(schema.myPosts))
+          .sort((a, b) => b.timeTs - a.timeTs)
+          .slice(0, 60)
+          .map((p) => `${p.threadBbsId}:${p.postNumber}:${p.reactions}`)
+          .join(" ");
       }
       if (mode === "quick") {
         // 在跑不叠派：syncing 是派发后未落地且在 10 分钟窗口内
@@ -4850,7 +5246,13 @@ export const Actions = {
           const rssItems = (await rssPromise).length;
           return { dispatched: false, syncing: before.syncing, lastPatrolAt: before.lastPatrolAt, mode, rssItems };
         }
-      } else if (before.syncing && before.requestedAt && Date.now() - before.requestedAt < PATROL_DEDUPE_MS) {
+      } else if (
+        before.requestedAt &&
+        (before.lastPatrolAt === null || before.requestedAt > before.lastPatrolAt) &&
+        Date.now() - before.requestedAt < PATROL_INFLIGHT_MS
+      ) {
+        // 防叠派认 25 分钟（PATROL_INFLIGHT_MS）：上一趟 full 还
+        // 没落地就不派第二趟，哪怕界面 syncing 的 10 分钟已过。
         const rssItems = (await rssPromise).length;
         return { dispatched: false, syncing: true, lastPatrolAt: before.lastPatrolAt, mode, rssItems };
       }
@@ -4859,11 +5261,16 @@ export const Actions = {
       try {
         let prompt: string;
         if (mode === "quick") {
-          // 已知楼数直接塞进指令（不让她多调一趟 getPatrolContext）：
-          // 她拿 list_threads 一比，有新楼/新帖/最后一楼没缓存的，
-          // 只拉最后一楼回来缓存，最新页卡片显示那一楼（仓库
-          // a595357）。! 标记最后一楼还没缓存的帖。
-          prompt = quickPatrolPrompt(quickKnown);
+          // 已知楼数、已知通知/我的直接塞进指令（不让她多调一趟
+          // getPatrolContext）：她拿 list_threads 一比，有新楼/新帖/
+          // 最后一楼没缓存的，只拉最后一楼回来缓存，最新页卡片显示
+          // 那一楼（仓库 a595357），! 标记最后一楼还没缓存的帖；
+          // 通知/我的只送增量，旧的不转写。
+          prompt = quickPatrolPrompt({
+            knownThreads: quickKnown,
+            knownNotifications: quickKnownNotifications,
+            knownMyPosts: quickKnownMyPosts,
+          });
         } else {
           const profile = await loadProfile(ctx);
           const previousProfile = profile.length
@@ -4943,6 +5350,9 @@ export const Actions = {
       consensusRetired: z.array(z.string()),
       consensusMemoryDirty: z.boolean(),
       backgroundSyncedAt: z.number().nullable(),
+      // 背景文件全文 SHA-256（还没同步过为 null）：同步脚本预比用，
+      // 巡帖本身不拼背景、不用它。
+      backgroundHash: z.string().nullable(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -5013,16 +5423,17 @@ export const Actions = {
         // 记忆文件待对账标记：过期/撤销/删除/恢复已进记忆的共识时
         // 置位，对账完调 markConsensusMemorySynced 清掉。
         consensusMemoryDirty: (await loadSetting(ctx, CONSENSUS_MEMORY_DIRTY)) === "1",
-        // 同步包上次同步时刻（null=还没送过）：full 巡帖每趟把
-        // 记忆全文与对齐/性格/身份/规矩/共识/专题/目标原文整包
-        // saveBackground 送入，讨论与拟稿带上。
+        // 背景文件上次同步时刻与全文哈希（null=还没送过）：背景
+        // 由唯一的同步任务整份 saveBackground 送入，巡帖不拼；
+        // 哈希供同步脚本预比，讨论与拟稿带整份。
         backgroundSyncedAt: Number((await loadSetting(ctx, BACKGROUND_SYNCED_AT)) ?? 0) || null,
+        backgroundHash: await loadBackgroundHash(ctx),
       };
     },
   }),
 
   ingestPatrol: defineAction({
-    description: "Muse巡帖回来用这个动作把增量结果送进空间：帖子（只带元数据，读过的附摘录与楼层；有新楼的帖至少附最后一楼 posts，最新页卡片显示它；score/reason/annotation 巡帖不带也不收，先服务端按标题粗评，完整楼层落地后另派整串正式评分/增量重评）、通知和她发过的帖；profileItems 只在重新提炼画像时传，传了整份替换同步来的部分、不传保留旧画像，他亲手定的不动。",
+    description: "Muse巡帖回来用这个动作把增量结果送进空间：帖子（只带元数据，读过的附摘录与楼层；有新楼的帖至少附最后一楼 posts，最新页卡片显示它；score/reason/annotation 巡帖不带也不收，先服务端按标题粗评，完整楼层落地后另派整串正式评分/增量重评）、通知和她发过的帖（quick 只送增量——新的和 reactions 变了的，full 全量对账；落地 upsert，旧的不重送也不丢）；profileItems 只在重新提炼画像时传，传了整份替换同步来的部分、不传保留旧画像，他亲手定的不动。落地后服务端顺带查共识积压：有已点头待提炼或记忆对账脏标记就另派一小趟提炼，不等四小时定时。",
     request: z.object({
       profileItems: z
         .array(
@@ -5183,6 +5594,7 @@ export const Actions = {
         excerpt: string;
         postsCount: number;
         annotation: string | null;
+        formalScored: number;
         reason: string | null;
         score: number | null;
         favorited: number;
@@ -5194,11 +5606,11 @@ export const Actions = {
           dismissed: row.dismissed === 1,
         });
         return {
-          // 已有评注的帖带正式分（整串正式评/增量重评打的），巡帖粗排不覆盖。
-          score: row.annotation && row.score !== null ? row.score : heuristic.score,
-          // 已有评注的帖理由是正经版（正式评分生成的），巡帖不盖；
-          // 没评注的先用画像匹配拼一句（仓库 b63d467 同规矩）。
-          reason: row.annotation ? (row.reason || heuristic.reason || null) : (heuristic.reason || null),
+          // 正式评过的帖带正式分（整串正式评/增量重评打的），巡帖粗排不覆盖。
+          score: formallyScored(row) && row.score !== null ? row.score : heuristic.score,
+          // 正式评过的帖理由是正经版（正式评分生成的），巡帖不盖；
+          // 没正式评的先用画像匹配拼一句（仓库 b63d467 同规矩）。
+          reason: formallyScored(row) ? (row.reason || heuristic.reason || null) : (heuristic.reason || null),
         };
       };
       // 真有新楼/改楼落地的帖才失效本帖（新楼追加在现有楼后面）；
@@ -5253,6 +5665,7 @@ export const Actions = {
           excerpt,
           postsCount: t.postsCount,
           annotation: prev?.annotation ?? null,
+          formalScored: prev?.formalScored ?? 0,
           reason: prev?.reason ?? null,
           score: prev?.score ?? null,
           favorited: prev?.favorited ?? 0,
@@ -5508,6 +5921,10 @@ export const Actions = {
       // 评分第二/三段：这趟楼层真落地且缓存齐了的帖，整串正式评
       // 或按新增楼层增量重评，不等他点开（上限与去重在派发里）。
       await dispatchScoringCandidates(ctx, [...changedThreadIds]);
+      // 共识顺带提炼：quick 落地时有已点头待提炼/记忆对账脏标记
+      // 就另派一小趟只做共识，不等四小时 full（full 落地同走，
+      // 通常已无积压不派）。防叠派与清账在派发里。
+      await dispatchConsensusDistillIfPending(ctx);
       return { ok: true, threads: args.threads.length, profileItems: profileItems.length };
     },
   }),
@@ -5718,6 +6135,9 @@ export const Actions = {
           // 「那帖/这帖」指代，产出结构化命令（仓库 b35289b）。
           visibleThreadIds: z.array(z.number().int().positive()).max(8).default([]),
           readingFloor: z.number().int().min(1).nullable().optional(),
+          // 当前来源筛选的名字（全部/MuseBBS/25ch/报刊名）：
+          // 她切来源前知道现在在哪一份，不重复切、不说错。
+          source: z.string().trim().max(80).optional(),
         })
         .optional(),
     }),
@@ -5875,6 +6295,11 @@ export const Actions = {
           () => distilledConsensusText(ctx, 6),
           (v) => ({ chars: v.length }),
         );
+        // 可切的来源清单（switch_source 写名字）：启用的来源名
+        // 带进页面上下文，她不用猜桌上摆了哪几份。
+        const enabledSourceNames = args.pageContext
+          ? (await listSources(ctx)).filter((s) => s.enabled).map((s) => s.name)
+          : [];
         const prompt = await timing.timed(
           "asm_prompt",
           () =>
@@ -5908,6 +6333,14 @@ export const Actions = {
                   }${
                     args.pageContext.readingFloor
                       ? `，正读到 #${args.pageContext.readingFloor} 楼`
+                      : ""
+                  }${
+                    args.pageContext.source
+                      ? `，来源筛选现在是「${args.pageContext.source}」`
+                      : ""
+                  }${
+                    enabledSourceNames.length > 1
+                      ? `；可切的来源：全部、${enabledSourceNames.join("、")}`
                       : ""
                   }。他说「那帖/这帖/刚才那帖」按上面可见帖号解析成具体帖号。`
                 : "",
@@ -5950,7 +6383,7 @@ export const Actions = {
   }),
 
   saveDiscussionReply: defineAction({
-    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus 与拟稿/作废服务端直接执行。点头类（发帖/存共识）不进 action。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。",
+    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版）/open_annotation{threadId?,annotationId?,floor?}（直达评注，省略帖号是当前帖、省略评注 id 落最新一条）/open_profile（打开用户画像/共识面板）/switch_source{source}（切来源筛选，source 写来源名或 id、全部写「全部」，服务端解析成规范 id）/scroll_feed{threadId}（信息流滚到某帖的卡并高亮）/translate_floor{floor,threadId?}（译某楼并落到那楼），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus 与拟稿/作废服务端直接执行。点头类（发帖/存共识）不进 action。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。",
     request: z.object({
       bbsId: z.number().int(),
       body: z.string().trim().min(1).max(4000),
@@ -5970,6 +6403,9 @@ export const Actions = {
           title: z.string().max(100).optional(),
           quoteNumber: z.number().int().positive().optional(),
           draftId: z.number().int().positive().optional(),
+          // switch_source 的来源名/id、open_annotation 的评注 id。
+          source: z.string().max(80).optional(),
+          annotationId: z.number().int().positive().optional(),
         })
         .nullable()
         .optional(),
@@ -6038,7 +6474,7 @@ export const Actions = {
       // 结构化命令与拟稿只放末条：补条还没核完，命令先落了会
       // 让界面/草稿抢在结论前面。moreComing 的条带了 action
       // 服务端丢命令、回复照存，她在末条重新带。
-      const action = args.moreComing ? null : validateUiAction(args.action);
+      let action = args.moreComing ? null : validateUiAction(args.action);
       if (action) {
         let ok = true;
         const targetThreadId =
@@ -6046,7 +6482,10 @@ export const Actions = {
           action.type === "favorite" ||
           action.type === "dismiss" ||
           action.type === "jump_floor" ||
-          action.type === "draft_reply"
+          action.type === "draft_reply" ||
+          action.type === "open_annotation" ||
+          action.type === "scroll_feed" ||
+          action.type === "translate_floor"
             ? action.threadId
             : undefined;
         if (targetThreadId !== undefined && targetThreadId > 0) {
@@ -6055,6 +6494,29 @@ export const Actions = {
             .from(schema.threads)
             .where(eq(schema.threads.bbsId, targetThreadId));
           ok = Boolean(target);
+        }
+        if (ok && action.type === "switch_source") {
+          // 来源名解析成规范 id 再落行：她写名字（少数派/25ch/
+          // MuseBBS/全部），界面只认 id（全部是空串）。认 id 本身、
+          // 名字（不分大小写）、kind 别名（25ch 指启用的那份
+          // 25ch 来源）；解析不到或来源停用就丢命令、回复照存，
+          // 界面不切到一份不存在的筛选上。
+          const wanted = action.source.trim();
+          if (!wanted || wanted === "全部" || wanted.toLowerCase() === "all") {
+            action = { type: "switch_source", source: "" };
+          } else {
+            const rows = await db.select().from(schema.sources);
+            const lower = wanted.toLowerCase();
+            const hit =
+              rows.find((r) => r.id === wanted) ??
+              rows.find((r) => r.name.toLowerCase() === lower) ??
+              rows.find((r) => r.kind === lower && r.enabled === 1);
+            if (hit && hit.enabled === 1) {
+              action = { type: "switch_source", source: hit.id };
+            } else {
+              ok = false;
+            }
+          }
         }
         if (ok && action.type === "withdraw_consensus") {
           // 撤销共识服务端直接执行（仓库 2845dab，cb65e14 容错+
@@ -6871,12 +7333,20 @@ export const Actions = {
                 .filter((i) => i >= 0),
             );
             const start = Number.isFinite(at) ? Math.max(0, at - 120) : 0;
+            // 草稿命中带状态与已发楼号：旧聊被挤出常驻历史后
+            // 靠这里找回，不能只剩正文、看不出发没发、发在哪楼。
+            const tag =
+              row.kind === "draft"
+                ? row.draftTitle
+                  ? `（新帖草稿《${row.draftTitle}》· ${draftStatusLabel(row)}）`
+                  : `（草稿 · ${draftStatusLabel(row)}）`
+                : "";
             chatMatches.push({
               where:
                 row.threadBbsId === 0
                   ? "信息流随处聊"
                   : `帖子 ${row.threadBbsId}${title ? `《${title}》` : ""}`,
-              who: row.author === "user" ? deployment.userName : deployment.museName,
+              who: `${row.author === "user" ? deployment.userName : deployment.museName}${tag}`,
               body: row.body.slice(start, start + 420),
               createdAt: row.createdAt.getTime(),
             });
@@ -7220,24 +7690,149 @@ export const Actions = {
     },
   }),
 
+  // 同步脚本预比口（只读）：唯一的同步任务拼好背景文件先算
+  // SHA-256，跟这里返回的 hash 比，一样就整份不送、这一趟
+  // 跳过；不一样才调 saveBackground。hash 还没同步过为 null。
+  getBackgroundSyncState: defineAction({
+    description:
+      "只读返回背景文件的同步状态：全文 SHA-256 哈希（UTF-8、十六进制小写，还没同步过为 null）、上次同步时刻与字数。唯一的同步任务拼好背景文件先算哈希跟这里比，一样就整份不送；不一样再调 saveBackground 整份送入。不返回背景原文。",
+    request: z.object({}),
+    response: z.object({
+      hash: z.string().nullable(),
+      syncedAt: z.number().nullable(),
+      chars: z.number(),
+    }),
+    async handler(ctx) {
+      const [hash, syncedAt, doc] = await Promise.all([
+        loadBackgroundHash(ctx),
+        loadSetting(ctx, BACKGROUND_SYNCED_AT),
+        loadSetting(ctx, BACKGROUND_TEXT),
+      ]);
+      return {
+        hash,
+        syncedAt: Number(syncedAt ?? 0) || null,
+        chars: doc?.length ?? 0,
+      };
+    },
+  }),
+
   saveBackground: defineAction({
     description:
-      "Muse同步时把拼好的一份背景文件整份送进空间、替换上一份：一份 markdown 文档，每份原文一个「## 标题」段——记忆全文原文打头，近况提要、对齐总结、性格设定、身份设定（身份设定原文）、工作规矩、共识记录、专题笔记、目标清单随后，均为原文不提炼不截断（近况提要除外，它本就是提炼的叙事版）。空间只认这一份文件、不认里面有哪些段，以后加内容只改同步的拼法；记忆读不到时整趟不送（旧背景留着），其余读不到的段 omit 不编造；人物档案与聊天记录不带。拟稿/改稿上下文原样带整份；聊天走双系统——落库时服务端从整份派生精简核心（近况/身份/性格节选）与目录索引预生成，聊天常驻只带核心+索引、需要时按段调取原文，所以每段「## 标题」写清。私人信息永不进公开帖，界面不回显。空文本不覆盖上一份。",
-    request: z.object({ text: z.string().max(1500000) }),
+      "唯一的同步任务把拼好的一份背景文件整份送进空间、替换上一份（与午夜星回同一份，脚本拼、模型不逐字重写原文；巡帖不拼背景）：一份 markdown 文档，每份原文一个「## 标题」段——记忆全文原文打头，近况提要、对齐总结、性格设定、身份设定（身份设定原文）、工作规矩、共识记录、专题笔记、目标清单随后，均为原文不提炼不截断（近况提要除外，它本就是提炼的叙事版）。空间只认这一份文件、不认里面有哪些段，以后加内容只改同步的拼法；记忆读不到时整趟不送（旧背景留着），其余读不到的段 omit 不编造；人物档案与聊天记录不带。内容和存着的一模一样时短路返回 unchanged=true，不重写、不动同步时刻；送之前可先调 getBackgroundSyncState 拿哈希预比。拟稿/改稿上下文原样带整份；聊天走双系统——落库时服务端从整份派生精简核心（近况/身份/性格节选）与目录索引预生成，聊天常驻只带核心+索引、需要时按段调取原文，所以每段「## 标题」写清。私人信息永不进公开帖，界面不回显。投递走 textBase64：同步脚本拼好文件后以文件引用 { \"$file\": 路径 } 送进这个字段，运行时转成 base64，服务端解码后与纯文本 text 走同一套落存/哈希短路逻辑（两个都送时以 textBase64 为准）；text 纯文本入参保留兼容旧投递。空文本不覆盖上一份（kept=true）。",
+    request: z.object({
+      /** 背景文件全文（纯文本，兼容旧投递）；和 textBase64 至少送一个，两个都送时以 textBase64 为准。 */
+      text: z.string().max(1500000).optional(),
+      /**
+       * 背景文件全文的 base64（UTF-8）：唯一的同步任务拼好文件后
+       * 以文件引用 { "$file": 路径 } 送进这个字段，运行时转成
+       * base64，服务端解码后与 text 走同一套落存/哈希短路逻辑。
+       * 解码后同样上限 1500000 字。
+       */
+      textBase64: z.string().min(1).max(8000000).optional(),
+    }),
     response: z.object({
       ok: z.boolean(),
       kept: z.boolean(),
+      unchanged: z.boolean(),
+      // 这份背景文件全文的 SHA-256，与 getBackgroundSyncState
+      // 的 hash 同一算法；空文本没送成时返回存着的那份哈希
+      // （还没有背景为空字符串）。
+      hash: z.string(),
       chars: z.number(),
       syncedAt: z.number(),
     }),
     async handler(ctx, args) {
-      const syncedAt = await storeBackground(ctx, args.text);
+      const raw = args.textBase64 !== undefined ? decodeBase64Text(args.textBase64) : (args.text ?? "");
+      if (raw.length > 1500000) throw new Error("背景文件太大了");
+      const saved = await storeBackground(ctx, raw);
+      if (!saved) {
+        return {
+          ok: true,
+          kept: true,
+          unchanged: true,
+          hash: (await loadBackgroundHash(ctx)) ?? "",
+          chars: 0,
+          syncedAt: Number((await loadSetting(ctx, BACKGROUND_SYNCED_AT)) ?? 0) || 0,
+        };
+      }
       return {
         ok: true,
-        kept: syncedAt === null,
-        chars: syncedAt === null ? 0 : args.text.length,
-        syncedAt: syncedAt ?? 0,
+        kept: false,
+        unchanged: saved.unchanged,
+        hash: saved.hash,
+        chars: saved.chars,
+        syncedAt: saved.syncedAt,
       };
+    },
+  }),
+
+  // 画像独立入口（2026-12-28 一个同步任务）：同步任务提炼完
+  // 近况可直接把带权重画像条目送进来，不必等巡帖；送过之后
+  // profile_synced_at 更新，full 巡帖 12 小时新鲜度门自然跳过
+  // 提炼。巡帖 ingestPatrol 带 profileItems 的旧路保留（手动
+  // 同步/兜底），两边整份替换同步部分、他亲手定的不动。
+  saveProfileItems: defineAction({
+    description:
+      "唯一的同步任务把提炼好的带权重画像条目整份送进空间（doing/topic/interest/avoid 四类，topic 是同一件事的稳定标识），替换同步来的那部分，他亲手定的不动；和存着的逐条一样时短路返回 unchanged=true、只记同步时刻。送过之后巡帖 12 小时内跳过画像提炼。空数组不收（不会拿空画像覆盖旧的）。",
+    request: z.object({
+      profileItems: z
+        .array(
+          z.object({
+            topic: z.string().trim().min(1).max(64),
+            kind: z.enum(["doing", "topic", "interest", "avoid"]),
+            text: z.string().trim().min(1).max(300),
+            weight: z.number().int().min(1).max(3).default(2),
+          }),
+        )
+        .min(1)
+        .max(16),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      items: z.number(),
+      unchanged: z.boolean(),
+      syncedAt: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const seenTopics = new Set<string>();
+      const items = args.profileItems.filter((item) => {
+        if (seenTopics.has(item.topic)) return false;
+        seenTopics.add(item.topic);
+        return true;
+      });
+      const existing = (await loadProfile(ctx)).filter((p) => p.source === "sync");
+      const unchanged =
+        existing.length === items.length &&
+        existing.every(
+          (p, i) =>
+            p.topic === items[i]?.topic &&
+            p.kind === items[i]?.kind &&
+            p.text === items[i]?.text &&
+            p.weight === items[i]?.weight,
+        );
+      const now = new Date();
+      if (!unchanged) {
+        const statements: BatchItem<"sqlite">[] = [
+          db.delete(schema.profileItems).where(eq(schema.profileItems.source, "sync")),
+          db.insert(schema.profileItems).values(
+            items.map((item, index) => ({
+              topic: item.topic,
+              kind: item.kind,
+              text: item.text,
+              weight: item.weight,
+              source: "sync" as const,
+              sortOrder: index,
+              updatedAt: now,
+            })),
+          ),
+        ];
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+        invalidateQueries(ctx, profileKey);
+      }
+      await saveSetting(ctx, "profile_synced_at", String(now.getTime()));
+      return { ok: true, items: items.length, unchanged, syncedAt: now.getTime() };
     },
   }),
 
@@ -7257,7 +7852,14 @@ export const Actions = {
         )
         .max(32),
     }),
-    response: z.object({ ok: z.boolean(), files: z.number(), chars: z.number(), syncedAt: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      files: z.number(),
+      chars: z.number(),
+      unchanged: z.boolean(),
+      hash: z.string(),
+      syncedAt: z.number(),
+    }),
     async handler(ctx, args) {
       let sections: BackgroundSection[] = args.files;
       if (!sections.some((f) => f.key === "memory" && f.text.trim())) {
@@ -7265,12 +7867,14 @@ export const Actions = {
         if (prev) sections = [prev, ...sections];
       }
       const doc = assembleBackground(sections);
-      const syncedAt = await storeBackground(ctx, doc);
+      const saved = await storeBackground(ctx, doc);
       return {
         ok: true,
         files: sections.filter((f) => f.text.trim()).length,
         chars: doc.length,
-        syncedAt: syncedAt ?? 0,
+        unchanged: saved?.unchanged ?? true,
+        hash: saved?.hash ?? ((await loadBackgroundHash(ctx)) ?? ""),
+        syncedAt: saved?.syncedAt ?? 0,
       };
     },
   }),
@@ -7644,7 +8248,7 @@ export const Actions = {
           set: { name, url: instruction, enabled: 1, lastError: null },
         });
       // 只是登记一份源：不搜、不失效信息流，下趟巡帖同步
-      // （下拉后台 quick / 半小时定时 full）时和其他源并行查。
+      // （下拉后台 quick / 四小时定时 full）时和其他源并行查。
       const sources = await listSources(ctx);
       const source = sources.find((src) => src.id === id) ?? sources[0];
       if (!source) throw new Error("没摆上，再试一次。");

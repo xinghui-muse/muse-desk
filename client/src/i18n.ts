@@ -35,6 +35,33 @@ const DICT: Record<string, [string, string]> = {
   不感兴趣: ["Not interested", "興味なし"],
   聊聊: ["Chat", "チャット"],
   发送: ["Send", "送信"],
+  语音输入: ["Voice input", "音声入力"],
+  结束录音: ["Stop recording", "録音を終了"],
+  "在听你说…": ["Listening…", "聞いています…"],
+  "输入框满了，先发出去再接着说。": [
+    "The input box is full — send this first, then keep talking.",
+    "入力欄がいっぱいです。まず送信してから続けてください。",
+  ],
+  "语音识别连不上，检查一下网络再点麦克风。": [
+    "Speech recognition can't connect — check your network and tap the microphone again.",
+    "音声認識に接続できません。ネットワークを確認して、もう一度マイクを押してください。",
+  ],
+  "麦克风没打开，在浏览器设置里允许这个页面用麦克风再试。": [
+    "The microphone is blocked — allow this page to use it in your browser settings, then try again.",
+    "マイクが許可されていません。ブラウザの設定でこのページのマイク使用を許可してから、もう一度お試しください。",
+  ],
+  "没找到可用的麦克风。": [
+    "No usable microphone found.",
+    "使えるマイクが見つかりません。",
+  ],
+  "这个浏览器不支持当前对话语言的语音识别。": [
+    "This browser doesn't support speech recognition for the current conversation language.",
+    "このブラウザは現在の会話言語の音声認識に対応していません。",
+  ],
+  "语音识别出了点问题，再点一次麦克风试试。": [
+    "Speech recognition hit a problem — tap the microphone to try again.",
+    "音声認識で問題が起きました。もう一度マイクを押してお試しください。",
+  ],
   点头: ["Approve", "承認"],
   不要了: ["Discard", "破棄"],
   存为共识: ["Save as consensus", "合意として保存"],
@@ -83,9 +110,9 @@ const DICT: Record<string, [string, string]> = {
     "Picked threads will line up here when {muse} is back.",
     "戻ったら選んだスレッドがここに並びます。",
   ],
-  "{muse}每半小时巡一圈，挑好的帖子会排在这里。": [
-    "{muse} patrols every half hour; picked threads will line up here.",
-    "30分ごとに巡回して、選んだスレッドをここに並べます。",
+  "{muse}每四小时巡一圈，下拉也能带回新帖，挑好的会排在这里。": [
+    "{muse} patrols every four hours; pull down to fetch new threads sooner. Picked ones will line up here.",
+    "4時間ごとに巡回します。下に引くと新しいスレッドも取りに行きます。選んだものはここに並びます。",
   ],
   "让{pronoun}去茶水间转一圈，按你们最近在做的事挑帖回来。": [
     "Send {muse} around the tearoom to pick threads about what you’ve been working on.",
@@ -534,6 +561,30 @@ const DICT: Record<string, [string, string]> = {
   ],
   "打开原文：{title}": ["Open original: {title}", "原文を開く：{title}"],
   "跳到第 {n} 楼看": ["Jump to post {n}", "{n}レスへ"],
+  "{id} 帖": ["Thread {id}", "スレッド{id}"],
+  "{id} 帖 #{n} 楼": ["Thread {id} #{n}", "スレッド{id} #{n}レス"],
+  "{id} 帖的评注": ["{muse}’s note on thread {id}", "スレッド{id}への注釈"],
+  "打开 {id} 帖": ["Open thread {id}", "スレッド{id}を開く"],
+  "打开 {id} 帖的第 {n} 楼": [
+    "Open thread {id} at post {n}",
+    "スレッド{id}の{n}レスを開く",
+  ],
+  "打开 {id} 帖的评注": [
+    "Open {muse}’s note on thread {id}",
+    "スレッド{id}への注釈を開く",
+  ],
+  "这帖不在当前信息流里。": [
+    "That thread isn’t in the current feed.",
+    "そのスレッドは今のフィードにありません。",
+  ],
+  "这帖还没有评注。": [
+    "No note on this thread yet.",
+    "このスレッドにはまだ注釈がありません。",
+  ],
+  "这条评注挂的那楼不在了。": [
+    "The post that note hangs under is gone.",
+    "注釈の付いていたレスがありません。",
+  ],
   "已发出，跳到第 {n} 楼看": [
     "Posted — jump to post {n}",
     "投稿済み。{n}レスへ",

@@ -28,7 +28,9 @@
 // 滚动与重载恢复、细金线聚焦、
 // 收藏撤销、画像面板。等待回复时状态只进输入框占位并停用输入；
 // 可执行建议的代码块带一键复制，共识块后跟自己的「存为共识」钮，
-// 聊天面板打开回到上次停留处、没记录默认最底，草稿同算历史；评注不进聊天，落在它覆盖的那批楼的最后一楼下。画像面板有
+// 聊天面板打开回到上次停留处、没记录默认最底，草稿同算历史；评注不进聊天，逐楼挂在各自楼下。聊天/评注里帖子引用标记
+// [[帖123|thread/123]]（带 #楼号/评注，链接文字短形式、帖名在正文里说）渲染成与 #N 楼同套链接，点开直达帖子/那楼/最新评注；界面命令另有直达评注、打开画像、切来源、
+// 信息流滚到某卡、译某楼。画像面板有
 // 「我们认同的事」——认同的东西经他点头提炼进Muse记忆。草稿改稿走
 // 「点评」：他只在输入框给意见，Muse重写正文，不直接改正文。帖内
 // 聊天与拟稿点评全程原地更新：输入文字只住输入框、打字不重渲整页，
@@ -56,6 +58,7 @@ import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { deployment } from "./deployment";
 import { setUiLang, t, tf, tServer, uiLang, type UiLang } from "./i18n";
+import { VoiceInput, voiceInputSupported, type VoiceInputState } from "./voiceInput";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -70,8 +73,9 @@ if (deployment.avatarUrl) {
 // 页面巡帖禁掉、信息流与巡帖解耦（他定，先禁页面巡帖排查全部
 // 重画，再定解耦）：页眉巡帖钮、切「最新」quick 同步、最新页缺
 // 最后一楼自动补拉、画像面板「同步近况并巡帖」都不再从页面派
-// 巡帖；服务端 refreshPatrol 同步拦带参数的调用，只放行每半小时
-// 定时那趟无参调用（定时巡帖，30 分钟一趟）与
+// 巡帖；服务端 refreshPatrol 同步拦带参数的调用，只放行每四小时
+// 定时那趟无参调用（定时巡帖 full 兜底，通知/我的靠下拉 quick
+// 增量跟上）与
 // 下拉触发的后台 quick 同步（background=true）。下拉先读本地库
 // 把已同步的新帖摆出来，同时后台派一趟 quick 同步（不挂提示、
 // 不等它回来），落地只落库不推页面——这趟拉回来的下次下拉/
@@ -139,7 +143,26 @@ type UiAction =
   // 收到只刷新讨论串把卡带出来。
   | { type: "draft_reply"; threadId?: number }
   | { type: "draft_new_post" }
-  | { type: "discard_draft"; threadId?: number };
+  | { type: "discard_draft"; threadId?: number }
+  // 2026-12-28 他定补五条跳转：直达评注（threadId 省略是当前帖、
+  // annotationId 省略落最新一条、floor 是它挂的楼）、打开用户
+  // 画像/共识面板、切来源筛选（source 是服务端解析好的规范 id，
+  // 空串=全部）、信息流滚到某帖的卡、译某楼并落到那楼。
+  | { type: "open_annotation"; threadId?: number; annotationId?: number; floor?: number }
+  | { type: "open_profile" }
+  | { type: "switch_source"; source: string }
+  | { type: "scroll_feed"; threadId: number }
+  | { type: "translate_floor"; floor: number; threadId?: number };
+
+// 聊天/评注里帖子引用标记 [[帖123|thread/123]]、[[帖123#21|thread/123#21]]、
+// [[帖123评注|thread/123评注]]（她写标记、不手写 URL，帖名在正文里说）：FloorRefText
+// 渲染成与 #N 楼同套的金色点线链接，点开转成同一套界面命令直达。
+type ThreadRef = { threadId: number; floor?: number; annotation?: boolean };
+function threadRefAction(ref: ThreadRef): UiAction {
+  if (ref.annotation) return { type: "open_annotation", threadId: ref.threadId };
+  if (ref.floor) return { type: "jump_floor", floor: ref.floor, threadId: ref.threadId };
+  return { type: "open_thread", threadId: ref.threadId };
+}
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "foryou", label: "推荐" },
@@ -436,6 +459,7 @@ const ICONS = {
   pen: "M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5z",
   x: "M5 5l14 14M19 5L5 19",
   check: "M4 12.5l5 5L20 6.5",
+  mic: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM19 10v2a7 7 0 0 1-14 0v-2M12 19v3",
 };
 
 // 真正滚动的不是窗口，是外层根容器（fixed + overflow:auto），
@@ -1083,6 +1107,8 @@ function parseUiAction(body: string): UiAction | null {
       tab?: unknown;
       floor?: unknown;
       hint?: unknown;
+      source?: unknown;
+      annotationId?: unknown;
     };
     if (a.type === "withdraw_consensus") {
       const threadId = Number(a.threadId);
@@ -1126,6 +1152,41 @@ function parseUiAction(body: string): UiAction | null {
           }
         : null;
     }
+    if (a.type === "open_annotation") {
+      const threadId = Number(a.threadId);
+      const annotationId = Number(a.annotationId);
+      const floor = Number(a.floor);
+      return {
+        type: "open_annotation",
+        ...(Number.isInteger(threadId) && threadId > 0 ? { threadId } : {}),
+        ...(Number.isInteger(annotationId) && annotationId > 0 ? { annotationId } : {}),
+        ...(Number.isInteger(floor) && floor > 0 ? { floor } : {}),
+      };
+    }
+    if (a.type === "open_profile") return { type: "open_profile" };
+    if (a.type === "switch_source") {
+      // 服务端已把来源名解析成规范 id（空串=全部）再落行。
+      return typeof a.source === "string"
+        ? { type: "switch_source", source: a.source }
+        : null;
+    }
+    if (a.type === "scroll_feed") {
+      const threadId = Number(a.threadId);
+      return Number.isInteger(threadId) && threadId > 0
+        ? { type: "scroll_feed", threadId }
+        : null;
+    }
+    if (a.type === "translate_floor") {
+      const floor = Number(a.floor);
+      const threadId = Number(a.threadId);
+      return Number.isInteger(floor) && floor > 0
+        ? {
+            type: "translate_floor",
+            floor,
+            ...(Number.isInteger(threadId) && threadId > 0 ? { threadId } : {}),
+          }
+        : null;
+    }
     if (a.type === "open_thread" || a.type === "dismiss") {
       const threadId = Number(a.threadId);
       return Number.isInteger(threadId) && threadId > 0 ? { type: a.type, threadId } : null;
@@ -1140,7 +1201,7 @@ function parseUiAction(body: string): UiAction | null {
 // 位置，没有记录默认最底。以前打开落到最后一条回复开头，后面
 // 追加的评注、草稿卡不算数，人被留在半截、还得自己往下翻——
 // 现在所有条目（聊天/草稿卡，气泡都带 data-mid；评注已搬到
-// 它覆盖的最后一楼下、不算聊天历史）同等算历史内容，停留位置
+// 各自楼下、不算聊天历史）同等算历史内容，停留位置
 // 按讨论串随走随存（sessionStorage，同
 // chat-open/draft 口径）：存首个可见条目的 id 与它相对历史区
 // 顶的偏移，打开时对回原处；停在底部附近存 atBottom，打开直接
@@ -1731,20 +1792,10 @@ export function App() {
       };
       void api
         .setUiLanguage({ language: next })
-        .then(() => {
-          invalidateAllContent();
-          // 换语言立即生效，翻译后台补（不等译完）；补完再
-          // 失效信息流/帖子摘「正在翻译中」标记，内容合并
-          // 照旧只放行标记、不整表重排。
-          void api
-            .backgroundCatchUp({})
-            .then(() => {
-              queryClient.invalidateQueries({ queryKey: ["feed"] });
-              queryClient.invalidateQueries({ queryKey: ["thread"] });
-            })
-            .catch(() => {});
-        })
+        .then(invalidateAllContent)
         .catch(invalidateAllContent);
+      // 翻译不自动做（他 2026-12-28 定）：换语言不踢后台翻译，
+      // 没译的内容停原文摆翻译钮，点哪楼译哪楼。
     },
     [queryClient],
   );
@@ -1924,6 +1975,13 @@ export function App() {
     loadThreadSeed(savedView.openThread),
   );
   const [profileOpen, setProfileOpen] = useState(false);
+  // scroll_feed 待滚的那张卡：stage 0 先在当前页签/筛选里找，
+  // 找不到放宽到推荐+全部（1），还找不到多拿一页（2），再没有
+  // 照实提示。命令可能从帖子聊天里来，先回信息流数据落地再滚。
+  const [pendingScrollFeed, setPendingScrollFeed] = useState<{
+    threadId: number;
+    stage: number;
+  } | null>(null);
   // 主页面冻结门控（他 2026-12-28 定原则，统一一处、不逐处打
   // 补丁）：聊天面板打开（信息流随处聊/帖子讨论任一）或任一输
   // 入框聚焦输入中，主页面一切数据更新只落库不进画面——失效推
@@ -2472,23 +2530,21 @@ export function App() {
     patrolStatus.data?.unreadNotifications ?? feed.data?.unreadNotifications ?? 0;
 
   // 先显示、后台慢慢做（仓库 3b9b68d）：新楼/新帖落地先摆出来，
-  // 评注与翻译在后台补——信息流显示完、巡帖回来、换语言后踢
-  // 一脚 backgroundCatchUp，不等它、不挡看帖，好了原地换/下次
-  // 重排生效。5 分钟节流，服务端另有去重与冷却。
+  // 正式评注在后台补（一批至多六篇并一个任务）——信息流显示
+  // 完、巡帖回来后踢一脚 backgroundCatchUp，不等它、不挡看
+  // 帖，下次重排生效。翻译不自动做，点翻译钮才译。5 分钟
+  // 节流，服务端另有去重。
   const lastCatchUpRef = useRef(0);
   const kickBackgroundCatchUp = useCallback(
     (force = false) => {
       const now = Date.now();
       if (!force && now - lastCatchUpRef.current < 5 * 60_000) return;
       lastCatchUpRef.current = now;
-      // 补活跑完失效一次当前页签：合并只摘卡片的「正在翻译
-      // 中」标记，内容顺序照旧冻结，不整表重排。
-      void api
-        .backgroundCatchUp({})
-        .then(() => invalidateFeed())
-        .catch(() => {});
+      // 补活只派评注任务、评注落地静默，下次切页签/下拉带回；
+      // 派完不失效信息流，停留页面不被惊动。
+      void api.backgroundCatchUp({}).catch(() => {});
     },
-    [invalidateFeed],
+    [],
   );
   // 只在首份数据和巡帖新落地时踢一脚，不随 feed.data 每次变化
   // 踢：以前任何一次重取（后台翻译失效、轮询）都算一脚，5 分钟
@@ -2550,8 +2606,8 @@ export function App() {
     } else {
       const manual = manualPatrolRef.current;
       // 手动意图只认触发时那一页、且十分钟内回来才算数：以前过期
-      // 检查排在 manualDone 后面，手动那趟没回来、半小时后定时巡
-      // 帖落地照样借旧意图整表重排；切去别的页签停着也一样被惊动。
+      // 检查排在 manualDone 后面，手动那趟没回来、之后定时巡帖
+      // 落地照样借旧意图整表重排；切去别的页签停着也一样被惊动。
       const manualExpired =
         manual !== null && Date.now() - manual.startedAt > 10 * 60_000;
       const manualDone =
@@ -3129,6 +3185,103 @@ export function App() {
           queryClient.invalidateQueries({ queryKey: ["thread", action.threadId] });
         })
         .catch(() => {});
+    } else if (action.type === "open_annotation") {
+      // 直达评注：同帖的由 ThreadView 自己收起聊天落评注，不到
+      // 这里；跨帖/随处聊进来，评注 id 与锚点楼齐了直接进帖落
+      // 那条评注，缺哪样先按帖解析（最新一条评注的 id 与锚点
+      // 楼在卡片字段里，指定 id 的在讨论串里找它挂的楼）；这帖
+      // 还没评注就进帖看帖子头，不给假落点。
+      const threadId = action.threadId ?? openThread;
+      if (threadId && threadId !== openThread) {
+        const open = (annotationId: number | null, floor: number | null) => {
+          saveFeedPositionFromView();
+          setTargetPost(floor);
+          setTargetAnnotation(annotationId);
+          setTargetBottom(false);
+          setOpenChat(false);
+          applyThreadSeed(threadId);
+          setOpenThread(threadId);
+        };
+        if (action.annotationId && action.floor) {
+          open(action.annotationId, action.floor);
+        } else {
+          void api
+            .getThread({ bbsId: threadId })
+            .then((thread) => {
+              if (action.annotationId) {
+                const row = thread.discussion.find(
+                  (m) => m.id === action.annotationId && m.kind === "annotation",
+                );
+                open(
+                  action.annotationId,
+                  action.floor ?? row?.annotationFloor ?? thread.card?.annotationFloor ?? null,
+                );
+              } else if (thread.card?.annotationId) {
+                open(
+                  thread.card.annotationId,
+                  action.floor ?? thread.card.annotationFloor,
+                );
+              } else {
+                open(null, action.floor ?? null);
+              }
+            })
+            .catch(() => open(action.annotationId ?? null, action.floor ?? null));
+        }
+      }
+    } else if (action.type === "open_profile") {
+      // 用户画像/共识面板是顶层浮层，帖子页/信息流都开得出来；
+      // 聊天面板留着在下面，关掉面板接着聊。
+      setProfileOpen(true);
+    } else if (action.type === "switch_source") {
+      // 切来源筛选（source 已是服务端解析好的规范 id，空串=
+      // 全部）：在帖子里先回信息流再切，页签不动。
+      if (openThread !== null) {
+        markOpenedThreadReadLocally(openThread);
+        feedPositionRef.current = null;
+        storageSet(IN_THREAD_KEY, null);
+        setTargetPost(null);
+        setTargetAnnotation(null);
+        setTargetBottom(false);
+        setOpenChat(false);
+        setOpenThread(null);
+      }
+      switchSource(action.source);
+    } else if (action.type === "scroll_feed") {
+      // 信息流滚到那帖的卡：先回信息流（不对齐进帖前那一屏，
+      // 落点就是那张卡），数据落地后 pendingScrollFeed 效应滚。
+      if (openThread !== null) {
+        markOpenedThreadReadLocally(openThread);
+        feedPositionRef.current = null;
+        storageSet(IN_THREAD_KEY, null);
+        setTargetPost(null);
+        setTargetAnnotation(null);
+        setTargetBottom(false);
+        setOpenChat(false);
+        setOpenThread(null);
+        allowFeedApply();
+        invalidateFeed();
+      }
+      setPendingScrollFeed({ threadId: action.threadId, stage: 0 });
+    } else if (action.type === "translate_floor") {
+      // 译某楼：同帖的由 ThreadView 自己译并跳楼，不到这里；
+      // 跨帖先派翻译（不等译完）再进帖落那楼，译好失效本帖
+      // 原地换上，翻译中楼上摆「正在翻译中」。
+      const threadId = action.threadId ?? openThread;
+      if (threadId && threadId !== openThread) {
+        void api
+          .translateFloor({ bbsId: threadId, floor: action.floor })
+          .then(() =>
+            queryClient.invalidateQueries({ queryKey: ["thread", threadId] }),
+          )
+          .catch(() => {});
+        saveFeedPositionFromView();
+        setTargetPost(action.floor);
+        setTargetAnnotation(null);
+        setTargetBottom(false);
+        setOpenChat(false);
+        applyThreadSeed(threadId);
+        setOpenThread(threadId);
+      }
     } else if (action.type === "withdraw_consensus") {
       // 撤销服务端已执行（仓库 2845dab）：共识失效已由讨论所在
       // 组件推过（帖内/随处聊都推），这里不再重复失效同一面，
@@ -3161,6 +3314,53 @@ export function App() {
     (bbsId: number, seed?: ThreadSeed) => openThreadFromFeed(bbsId, { seed }),
     [openThreadFromFeed],
   );
+  // 信息流侧帖子引用标记（卡片评注/理由里 [[帖…]]）的落点：
+  // 转成同一套界面命令执行，引用恒定不击穿卡片 memo。
+  const openThreadRefFromFeed = useCallback(
+    (ref: ThreadRef) => executeUiActionRef.current(threadRefAction(ref)),
+    [],
+  );
+  // scroll_feed 落地：卡在当前列表里就滚过去高亮几秒，锚点记
+  // 成这张卡（回列表对齐/重排保位都认它，不拽回旧位置）；不在
+  // 就放宽页签/来源再找，还不在多拿一页，再没有照实提示。
+  useEffect(() => {
+    if (!pendingScrollFeed || openThread !== null || !data) return;
+    const el = document.querySelector<HTMLElement>(
+      `[data-thread-id="${pendingScrollFeed.threadId}"]`,
+    );
+    if (el) {
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+      el.classList.add("feed-card-flash");
+      setTimeout(() => el.classList.remove("feed-card-flash"), 2600);
+      feedPositionRef.current = {
+        scrollTop: scrollContainer(document.querySelector("main")).scrollTop,
+        anchorId: el.dataset.threadAnchor ?? "",
+        anchorTop: el.getBoundingClientRect().top,
+      };
+      setPendingScrollFeed(null);
+      return;
+    }
+    if (
+      pendingScrollFeed.stage === 0 &&
+      (sourceFilter !== "" || tab === "notifications" || tab === "mine")
+    ) {
+      setPendingScrollFeed({ ...pendingScrollFeed, stage: 1 });
+      if (tab === "notifications" || tab === "mine") switchTab("foryou");
+      if (sourceFilter !== "") switchSource("");
+      return;
+    }
+    if (pendingScrollFeed.stage < 2 && data.hasMore) {
+      setPendingScrollFeed({ ...pendingScrollFeed, stage: 2 });
+      loadMoreFeed();
+      return;
+    }
+    setNotice(t("这帖不在当前信息流里。"));
+    setPendingScrollFeed(null);
+    // switchTab/switchSource/loadMoreFeed 每趟重建，靠 stage 前进
+    // 防重复，不进依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingScrollFeed, openThread, data, tab, sourceFilter]);
   // 下拉刷新：列表顶上竖直拉满 PULL_REFRESH_THRESHOLD 松手，
   // 才走 quick 同步。pullDyRef 是手势的真值（松手那一刻读它，
   // 不读可能还没渲染完的 state），state 只喂提示的进度。
@@ -3567,6 +3767,7 @@ export function App() {
                   // 巡帖开始/结束翻转不重渲整张列表。
                   syncing={data.cards.length === 0 && syncing}
                   onOpen={openThreadFromFeed}
+                  onOpenThreadRef={openThreadRefFromFeed}
                   onDismiss={dismissCard}
                   onFavorite={favoriteCard}
                   onCardTranslate={onCardTranslate}
@@ -3599,6 +3800,12 @@ export function App() {
             </main>
             <FeedChat
               tabLabel={TABS.find((t) => t.key === tab)?.label ?? tab}
+              sourceLabel={
+                sourceFilter
+                  ? (data?.sources.find((src) => src.id === sourceFilter)?.name ??
+                    sourceFilter)
+                  : "全部"
+              }
               onUiAction={executeUiActionStable}
               onOpenThread={feedChatOpenThread}
               onOpenChange={setFeedChatOpen}
@@ -3639,6 +3846,7 @@ const FeedList = memo(function FeedList({
   hasPatrolled,
   syncing,
   onOpen,
+  onOpenThreadRef,
   onDismiss,
   onFavorite,
   onCardTranslate,
@@ -3660,6 +3868,8 @@ const FeedList = memo(function FeedList({
       anchorKey?: string;
     },
   ) => void;
+  // 卡片评注/理由里帖子引用标记 [[帖…]] 的落点（引用恒定）。
+  onOpenThreadRef: (ref: ThreadRef) => void;
   onDismiss: (card: Card) => void;
   onFavorite: (card: Card, floor: number) => void;
   onCardTranslate: (bbsId: number) => void;
@@ -3697,7 +3907,7 @@ const FeedList = memo(function FeedList({
             ? t("回来就把挑好的帖子排在这里。")
             : onRefresh
               ? t("让{pronoun}去茶水间转一圈，按你们最近在做的事挑帖回来。")
-              : t("{muse}每半小时巡一圈，挑好的帖子会排在这里。")}
+              : t("{muse}每四小时巡一圈，下拉也能带回新帖，挑好的会排在这里。")}
         </p>
         {!syncing && onRefresh && (
           <button
@@ -3714,7 +3924,7 @@ const FeedList = memo(function FeedList({
   return (
     <ul>
       {cards.map((card) => (
-        <li key={cardKey(card)} data-thread-anchor={`thread-${cardKey(card)}`} data-thread-id={card.bbsId} className="border-b border-[var(--border)]">
+        <li key={cardKey(card)} data-thread-anchor={`thread-${cardKey(card)}`} data-thread-id={card.bbsId} className="scroll-mt-32 border-b border-[var(--border)]">
           <ThreadCard
             card={card}
             missingStalled={missingStalledKeys.has(missingFloorKey(card))}
@@ -3722,6 +3932,7 @@ const FeedList = memo(function FeedList({
             showReason={tab === "foryou"}
             showDismiss={tab !== "favorites"}
             onOpen={onOpen}
+            onOpenThreadRef={onOpenThreadRef}
             onDismiss={onDismiss}
             onFavorite={onFavorite}
             onCardTranslate={onCardTranslate}
@@ -3739,8 +3950,29 @@ const FeedList = memo(function FeedList({
 // 只在知道总楼数且不超它时才认，免得把年份之类误认成楼）；
 // 超出总楼数的当普通文本，不给假落点。没有跳楼回调（信息流
 // 随处聊，楼号指哪帖说不清）就原样排字。
-const FLOOR_REF = />>\s*(\d+)|#(\d+)\s*楼|第\s*(\d+)\s*楼|#(\d+)/g;
-const QUOTE_REF = />>\s*(\d+)/g;
+// 帖子引用标记 [[帖123|thread/123]] / [[帖123#21|thread/123#21]] /
+// [[帖123评注|thread/123评注]] 同一套渲染（2026-12-28 他定，
+// 同日晚改短形式）：她写标记、不手写 URL，帖名留在正文里说，
+// 链接文字只作短引用 thread/123 行内排版，点开直达帖子/那楼/
+// 最新评注。没有帖子回调的地方（楼层正文、折叠预览）标记只
+// 剥成短引用排字，不把标记原文摆给人看。
+const THREAD_REF = /\[\[帖(\d+)(?:#(\d+)|(评注))?(?:\|([^\]\n]{1,80}))?\]\]/g;
+// 链接与前后正文同段连续排：标记被写在单独一行（前后带
+// 换行/空行）时渲染前把换行收掉，链接接回句子里，标点
+// 跟随（他 2026-12-28 真机反馈链接前后多了换行）。拉丁
+// 词界处补一个空格，免得词粘在一起；只动标记紧挨着的
+// 换行，正文其余分段不动。
+function joinThreadRefBreaks(text: string): string {
+  return text
+    .replace(/([^\s])\s*\n\s*(\[\[帖[^\]\n]+\]\])/g, (_m, before: string, ref: string) =>
+      /[A-Za-z0-9]/.test(before) ? `${before} ${ref}` : `${before}${ref}`,
+    )
+    .replace(/(\[\[帖[^\]\n]+\]\])\s*\n\s*([^\s])/g, (_m, ref: string, after: string) =>
+      /[A-Za-z0-9]/.test(after) ? `${ref} ${after}` : `${ref}${after}`,
+    );
+}
+const FLOOR_REF = /\[\[帖(\d+)(?:#(\d+)|(评注))?(?:\|([^\]\n]{1,80}))?\]\]|>>\s*(\d+)|#(\d+)\s*楼|第\s*(\d+)\s*楼|#(\d+)/g;
+const QUOTE_REF = /\[\[帖(\d+)(?:#(\d+)|(评注))?(?:\|([^\]\n]{1,80}))?\]\]|>>\s*(\d+)/g;
 // 总楼数变了（自己刚发出的那楼把楼数抬高一格）不等于每楼都要
 // 重画：maxFloor 只决定正文里楼号引用点不点得动，只有引用恰好
 // 跨过新旧楼数之间那段、点动与否翻面时才需要重渲。楼层与气泡
@@ -3755,9 +3987,12 @@ function maxFloorChangeAffects(
   if (prevMax === nextMax) return false;
   const lo = Math.min(prevMax ?? 0, nextMax ?? 0);
   const hi = Math.max(prevMax ?? 0, nextMax ?? 0);
+  // 帖子标记里的 #楼号不认总楼数（点开跨帖直达），先剥掉再看
+  // 本帖楼号引用有没有跨过新旧楼数之间那段。
+  const plain = text.replace(THREAD_REF, "");
   const ref = quoteOnly ? />>\s*(\d+)/g : />>\s*(\d+)|#(\d+)\s*楼|第\s*(\d+)\s*楼|#(\d+)/g;
   let m: RegExpExecArray | null;
-  while ((m = ref.exec(text)) !== null) {
+  while ((m = ref.exec(plain)) !== null) {
     const floor = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
     if (floor > lo && floor <= hi) return true;
   }
@@ -3767,12 +4002,16 @@ function FloorRefText({
   text,
   maxFloor,
   onJumpFloor,
+  onOpenThreadRef,
   quoteOnly = false,
   asText = false,
 }: {
   text: string;
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
+  // 帖子引用标记 [[帖123…]] 的落点：聊天/评注/理由里给，点开
+  // 直达帖子/那楼/最新评注；不给就只剥成显示文字。
+  onOpenThreadRef?: (ref: ThreadRef) => void;
   // 正文里的 >>N 直接就是引用链接（仓库 17b17f7）：只认 >>N、
   // 原字样保留上色，不改写成 #N 楼，也不误认正文里的 #数字。
   quoteOnly?: boolean;
@@ -3780,15 +4019,82 @@ function FloorRefText({
   // 里挂着点不到的按钮是假 affordance，展开后恢复可点。
   asText?: boolean;
 }) {
-  if (!onJumpFloor) return <>{text}</>;
+  text = joinThreadRefBreaks(text);
+  if (!onJumpFloor && !onOpenThreadRef && !text.includes("[[帖")) return <>{text}</>;
   const parts: ReactNode[] = [];
   let last = 0;
   let m: RegExpExecArray | null;
   const ref = quoteOnly ? QUOTE_REF : FLOOR_REF;
   ref.lastIndex = 0;
+  // 行内左对齐随文排：button 默认 inline-block 且文字居中，
+  // 长帖名会自成一块、换行后居中、和前后正文断开（他
+  // 2026-12-28 真机反馈链接对齐有问题）；inline 后像普通
+  // 文字一样折行续排，后面的标点也跟得上。
+  const linkClass =
+    "inline rounded px-0.5 text-left align-baseline font-medium text-[var(--gold)] underline decoration-dotted underline-offset-2";
   while ((m = ref.exec(text)) !== null) {
-    const bare = !quoteOnly && m[4] !== undefined;
-    const floor = Number(m[1] ?? m[2] ?? m[3] ?? m[4]);
+    if (m[1] !== undefined) {
+      // 帖子引用标记：链接文字一律短形式 thread/123（带楼
+      // thread/123#21、评注 thread/123评注），由帖号派生、不认
+      // 竖线后写了什么——长帖名当链接文字会整段折行、和前后
+      // 正文断开（他 2026-12-28 真机反馈）。帖名留在正文里说；
+      // 旧标记竖线后是长帖名的，帖名降为普通正文排在短链接
+      // 前，不丢信息。没有回调或折叠预览里只上色排字。
+      const threadId = Number(m[1]);
+      const refFloor = m[2] !== undefined ? Number(m[2]) : undefined;
+      const annotation = m[3] !== undefined;
+      const label = annotation
+        ? `thread/${threadId}评注`
+        : refFloor
+          ? `thread/${threadId}#${refFloor}`
+          : `thread/${threadId}`;
+      const rawLabel = m[4]?.trim();
+      const titleText =
+        rawLabel && rawLabel !== label
+          ? rawLabel
+              .replace(/\s*#\d+\s*楼$/, "")
+              .replace(/的评注$/, "")
+              .trim() || undefined
+          : undefined;
+      if (m.index > last) parts.push(text.slice(last, m.index));
+      const link =
+        asText || !onOpenThreadRef ? (
+          <span className={`${linkClass} whitespace-nowrap`}>{label}</span>
+        ) : (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenThreadRef({
+                threadId,
+                ...(refFloor ? { floor: refFloor } : {}),
+                ...(annotation ? { annotation: true } : {}),
+              });
+            }}
+            aria-label={
+              annotation
+                ? tf("打开 {id} 帖的评注", { id: threadId })
+                : refFloor
+                  ? tf("打开 {id} 帖的第 {n} 楼", { id: threadId, n: refFloor })
+                  : tf("打开 {id} 帖", { id: threadId })
+            }
+            className={`min-h-0 ${linkClass} whitespace-nowrap`}
+          >
+            {label}
+          </button>
+        );
+      parts.push(
+        <span key={`${m.index}-t${threadId}`}>
+          {titleText ? `${titleText} ` : null}
+          {link}
+        </span>,
+      );
+      last = m.index + m[0].length;
+      continue;
+    }
+    if (!onJumpFloor) continue;
+    const bare = !quoteOnly && m[8] !== undefined;
+    const floor = Number(m[5] ?? m[6] ?? m[7] ?? m[8]);
     const before = m.index > 0 ? text[m.index - 1] : "";
     const valid =
       floor >= 1 &&
@@ -3798,10 +4104,7 @@ function FloorRefText({
     if (m.index > last) parts.push(text.slice(last, m.index));
     parts.push(
       asText ? (
-        <span
-          key={`${m.index}-${floor}`}
-          className="rounded px-0.5 font-medium text-[var(--gold)] underline decoration-dotted underline-offset-2"
-        >
+        <span key={`${m.index}-${floor}`} className={linkClass}>
           {quoteOnly ? m[0] : tf("#{n} 楼", { n: floor })}
         </span>
       ) : (
@@ -3814,7 +4117,7 @@ function FloorRefText({
             onJumpFloor(floor);
           }}
           aria-label={tf("跳到第 {n} 楼看", { n: floor })}
-          className="min-h-0 rounded px-0.5 font-medium text-[var(--gold)] underline decoration-dotted underline-offset-2"
+          className={`min-h-0 ${linkClass}`}
         >
           {quoteOnly ? m[0] : tf("#{n} 楼", { n: floor })}
         </button>
@@ -3990,6 +4293,7 @@ const ThreadCard = memo(function ThreadCard({
   showReason,
   showDismiss,
   onOpen,
+  onOpenThreadRef,
   onDismiss,
   onFavorite,
   onCardTranslate,
@@ -4010,6 +4314,7 @@ const ThreadCard = memo(function ThreadCard({
       anchorKey?: string;
     },
   ) => void;
+  onOpenThreadRef: (ref: ThreadRef) => void;
   onDismiss: (card: Card) => void;
   onFavorite: (card: Card, floor: number) => void;
   onCardTranslate: (bbsId: number) => void;
@@ -4209,6 +4514,7 @@ const ThreadCard = memo(function ThreadCard({
                   text={card.reason}
                   maxFloor={card.postsCount}
                   onJumpFloor={(floor) => onOpen(card.bbsId, { targetPost: floor })}
+                  onOpenThreadRef={onOpenThreadRef}
                 />
               </span>
             </p>
@@ -4245,6 +4551,7 @@ const ThreadCard = memo(function ThreadCard({
                   onJumpFloor={(floor) =>
                     onOpen(card.bbsId, { targetPost: floor, anchorKey })
                   }
+                  onOpenThreadRef={onOpenThreadRef}
                 />
               </p>
             </div>
@@ -4512,7 +4819,7 @@ const MyPostsList = memo(function MyPostsList({
 // 聊天里明说发都照帖内，发出后落款点进新帖。发送时带当前页签与
 // 屏幕上可见的几帖进上下文，她知道他在看什么。可见卡片的帖号一并
 // 带上（仓库 5db4b32），他说「打开那帖」服务端就跳屏幕上第一帖。
-// 收起只剩头像钮，点「收起聊天 ⌄」或点面板外收起；等待回复只进
+// 收起只剩头像钮，点面板头头像名字 ∨ 或点面板外收起；等待回复只进
 // 输入框占位。
 // 气泡 memo：讨论轮询只追加新气泡，旧气泡不重渲、不重排版；
 // 帖内讨论与信息流随处聊共用。
@@ -4534,6 +4841,7 @@ const MuseBubble = memo(function MuseBubble({
   onSaveConsensus,
   maxFloor,
   onJumpFloor,
+  onOpenThreadRef,
 }: {
   msg: DiscussionMsg;
   savedHints: Set<string>;
@@ -4542,6 +4850,8 @@ const MuseBubble = memo(function MuseBubble({
   /** 帖子聊天里才给：回复提到 #N 楼可点跳楼；随处聊不给。 */
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
+  /** 帖子引用标记 [[帖…]] 的落点，随处聊与帖内都给。 */
+  onOpenThreadRef?: (ref: ThreadRef) => void;
 }) {
   return (
     <div
@@ -4555,11 +4865,17 @@ const MuseBubble = memo(function MuseBubble({
         onSaveConsensus={onSaveConsensus}
         maxFloor={maxFloor}
         onJumpFloor={onJumpFloor}
+        onOpenThreadRef={onOpenThreadRef}
       />
     </div>
   );
 }, (prev, next) => {
-  if (prev.msg !== next.msg || prev.onJumpFloor !== next.onJumpFloor) return false;
+  if (
+    prev.msg !== next.msg ||
+    prev.onJumpFloor !== next.onJumpFloor ||
+    prev.onOpenThreadRef !== next.onOpenThreadRef
+  )
+    return false;
   // 已存共识清单/存着状态只影响带共识块的气泡：点存一条时清单换新
   // 引用，以前整串气泡跟着重渲；没共识字样的气泡与它无关，原地不动。
   if (
@@ -4572,11 +4888,16 @@ const MuseBubble = memo(function MuseBubble({
   return !maxFloorChangeAffects(next.msg.body, false, prev.maxFloor, next.maxFloor);
 });
 
-// 评注块 memo（同 MuseBubble 口径）：评注不进聊天，摆在它覆盖
-// 的那批楼的最后一楼下（一条评多楼挂其中最后一楼），楼号引用
+// 评注块 memo（同 MuseBubble 口径）：评注不进聊天，逐楼摆在
+// 各自那一楼下面（有价值的楼才有），楼号引用
 // 可点照旧。布局风格与信息流卡片评注同一套：实底圆角框、头像
 // 与署名（部署配置）同行、正文跟在署名后，不写「评注」二字。
-// 从信息流点评注进来落到这条本身时高亮几秒（highlighted）。
+// 批总结（annotationSummary）框体与逐楼短评同款实底无边
+// （2026-12-29 他定：金边太显眼），区隔只靠前面一条比帖子
+// 分割线还淡的连续线、左右顶满与帖子分割线同宽、中间向下
+// 折成 v 收束上文（PostFloors 摆）。
+// 从信息流点评注进来落到这条本身时高亮几秒
+// （highlighted）。
 // 只认它自己那条、高亮与楼号引用是否跨过总楼数，帖子页其它
 // 重渲（打字、提示、滚动阈值）不让整列评注跟着重排版。
 const AnnotationBubble = memo(
@@ -4585,11 +4906,13 @@ const AnnotationBubble = memo(
     maxFloor,
     highlighted,
     onJumpFloor,
+    onOpenThreadRef,
   }: {
     msg: DiscussionMsg;
     maxFloor?: number;
     highlighted?: boolean;
     onJumpFloor?: (floor: number) => void;
+    onOpenThreadRef?: (ref: ThreadRef) => void;
   }) {
     return (
       <div
@@ -4605,7 +4928,12 @@ const AnnotationBubble = memo(
           <span className="mr-1.5 font-medium text-[var(--gold)]">
             {deployment.museName}
           </span>
-          <FloorRefText text={msg.body} maxFloor={maxFloor} onJumpFloor={onJumpFloor} />
+          <FloorRefText
+            text={msg.body}
+            maxFloor={maxFloor}
+            onJumpFloor={onJumpFloor}
+            onOpenThreadRef={onOpenThreadRef}
+          />
         </p>
       </div>
     );
@@ -4614,6 +4942,7 @@ const AnnotationBubble = memo(
     prev.msg === next.msg &&
     prev.highlighted === next.highlighted &&
     prev.onJumpFloor === next.onJumpFloor &&
+    prev.onOpenThreadRef === next.onOpenThreadRef &&
     !maxFloorChangeAffects(next.msg.body, false, prev.maxFloor, next.maxFloor),
 );
 
@@ -4630,6 +4959,7 @@ const DiscussionList = memo(function DiscussionList({
   onSaveConsensus,
   maxFloor,
   onJumpFloor,
+  onOpenThreadRef,
   reviseDraftId,
   onRevise,
   onDraftChanged,
@@ -4647,6 +4977,7 @@ const DiscussionList = memo(function DiscussionList({
   onSaveConsensus: (hint: string) => void;
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
+  onOpenThreadRef?: (ref: ThreadRef) => void;
   reviseDraftId: number | null;
   onRevise: (id: number) => void;
   onDraftChanged: () => void;
@@ -4684,6 +5015,7 @@ const DiscussionList = memo(function DiscussionList({
             onSaveConsensus={onSaveConsensus}
             maxFloor={maxFloor}
             onJumpFloor={onJumpFloor}
+            onOpenThreadRef={onOpenThreadRef}
           />
         ),
       )}
@@ -4699,6 +5031,50 @@ const DiscussionList = memo(function DiscussionList({
 // 拟稿、失败恢复时经 handle 读写文字；有无文字只在空/非空翻转时
 // 报一次（拟稿钮 aria 说明用），不逐字惊动父级。草稿持久化也在这里
 // 随走随存，不推任何失效。
+// 语音输入（与角色聊天空间同一套，见 voiceInput.ts）：输入框
+// 左下角麦克风与右下角发送钮对应，点录音、再点结束，浏览器
+// 自带识别切段转写，每段落进输入框草稿（可改、随走随存），
+// 发送仍点发送钮；正在识别的半句只占位预览。识别语言跟
+// 对话走：她上一条回复主要是英文/日语就切英文/日语识别，
+// 否则跟界面语言；识别器每次重启重新取，切换对话语言后
+// 下一段就跟上。回声丢弃：她回复刚落地的几秒里，转写段落
+// 若和她那条回复逐字对得上，当回声丢掉（朗读/外放被麦克风
+// 收回去的那种）；过了这几秒用户复述她的话照常进草稿——
+// 练英文跟着念正是要发的。等回复时输入停用，麦克风同口径
+// 停用，录音中发送/收面板就叫停，尾段照常落进下一份草稿。
+/** postDiscussion.body 上限，转写拼接不许超过。 */
+const COMPOSER_TEXT_LIMIT = 2000;
+
+function normalizeForEcho(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function isEcho(segment: string, herText: string): boolean {
+  const seg = normalizeForEcho(segment);
+  if (seg.length < 6) return false;
+  const hers = normalizeForEcho(herText);
+  return hers.includes(seg) || (hers.length >= 6 && seg.includes(hers));
+}
+
+function recognitionLang(herText: string): string {
+  const latin = (herText.match(/[A-Za-z]/g) ?? []).length;
+  const kana = (herText.match(/[぀-ヿ]/g) ?? []).length;
+  const cjk = (herText.match(/[㐀-鿿]/g) ?? []).length;
+  if (latin > (cjk + kana) * 2 && latin >= 8) return "en-GB";
+  if (kana >= 4) return "ja-JP";
+  if (cjk >= 4) return "zh-CN";
+  const ui = uiLang();
+  return ui === "en" ? "en-GB" : ui === "ja" ? "ja-JP" : "zh-CN";
+}
+
+/** 转写段落拼进草稿：拉丁词之间补空格，中文/标点直接接。 */
+function appendSegment(text: string, segment: string): string {
+  if (!text) return segment;
+  const needSpace =
+    /[A-Za-z0-9]$/.test(text) && /^[A-Za-z0-9]/.test(segment);
+  return needSpace ? `${text} ${segment}` : `${text}${segment}`;
+}
+
 type ChatComposerHandle = {
   getText: () => string;
   setText: (text: string) => void;
@@ -4715,6 +5091,7 @@ const ChatComposer = memo(function ChatComposer({
   sendDisabled,
   sendLabel,
   visible,
+  herLastText,
   handleRef,
   onSend,
   onEscape,
@@ -4730,6 +5107,8 @@ const ChatComposer = memo(function ChatComposer({
   sendLabel: string;
   /** 面板展开时重算高度（收起时输入框不在 DOM 里）。 */
   visible: boolean;
+  /** 她上一条聊天回复原文：识别语言与回声比对认它。 */
+  herLastText: string;
   handleRef: RefObject<ChatComposerHandle | null>;
   onSend: (body: string) => void;
   onEscape: () => void;
@@ -4744,15 +5123,16 @@ const ChatComposer = memo(function ChatComposer({
   useEffect(() => {
     onHasTextChange?.(hasText);
   }, [hasText, onHasTextChange]);
-  // 整宽大框随内容长高（上限 176px：约五行文字 + 底部按钮留白），
-  // 长句整段看得见；发送清空、重载恢复草稿时都重算，不靠
-  // field-sizing 一家（仓库 web/app.js autoGrow）。高度只动面板
-  // 自己（fixed 贴底向上长），不推帖子页。
+  // 一行紧凑（他 2026-12-28 真机反馈：旧框只能显示一行、底部
+  // 图标行中间全浪费）：麦克风、输入、发送同一行，输入随内容
+  // 向上长高（上限 144px，约六行），图标贴底。发送清空、重载
+  // 恢复草稿时都重算。高度只动面板自己（fixed 贴底向上长），
+  // 不推帖子页。
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input) return;
     input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 176)}px`;
+    input.style.height = `${Math.min(input.scrollHeight, 144)}px`;
   }, [text, visible]);
   useLayoutEffect(() => {
     handleRef.current = {
@@ -4772,51 +5152,151 @@ const ChatComposer = memo(function ChatComposer({
       blur: () => inputRef.current?.blur(),
     };
   });
+  // 语音输入状态只住输入框自己：interim 每半句变一次，只重渲
+  // 输入框这一格，不惊动面板与背后的页面（同打字口径）。
+  const [voice, setVoice] = useState<VoiceInputState>({
+    recording: false,
+    active: false,
+    interim: "",
+    error: null,
+  });
+  const [micSupported] = useState(voiceInputSupported);
+  const [micNote, setMicNote] = useState("");
+  const herTextRef = useRef(herLastText);
+  herTextRef.current = herLastText;
+  // 她回复落地时刻：回声窗口从那一刻起算几秒（见文件头注释）。
+  // 首帧带进来的旧回复不算刚落地。
+  const herArrivedAtRef = useRef(0);
+  const prevHerTextRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevHerTextRef.current !== null && prevHerTextRef.current !== herLastText) {
+      herArrivedAtRef.current = Date.now();
+    }
+    prevHerTextRef.current = herLastText;
+  }, [herLastText]);
+  const voiceRef = useRef<VoiceInput | null>(null);
+  if (voiceRef.current === null) {
+    voiceRef.current = new VoiceInput({
+      onSegment: (segment) => {
+        if (
+          Date.now() - herArrivedAtRef.current < 3_000 &&
+          isEcho(segment, herTextRef.current)
+        ) {
+          return;
+        }
+        setText((prev) => {
+          const next = appendSegment(prev, segment);
+          if (next.length <= COMPOSER_TEXT_LIMIT) return next;
+          // 框满了：截到上限、叫停录音，话不丢、也不超服务端上限。
+          queueMicrotask(() => {
+            voiceRef.current?.stop();
+            setMicNote(t("输入框满了，先发出去再接着说。"));
+          });
+          return next.slice(0, COMPOSER_TEXT_LIMIT);
+        });
+      },
+      lang: () => recognitionLang(herTextRef.current),
+      onChange: setVoice,
+    });
+  }
+  useEffect(() => () => voiceRef.current?.dispose(), []);
+  // 等回复（输入停用）或面板收起时叫停录音：按钮停用了还录着，
+  // 用户没法结束；尾段转写照常落进草稿。
+  useEffect(() => {
+    if (disabled || !visible) voiceRef.current?.stop();
+  }, [disabled, visible]);
+  const voiceErrorText =
+    voice.error === "network"
+      ? t("语音识别连不上，检查一下网络再点麦克风。")
+      : voice.error === "not-allowed"
+        ? t("麦克风没打开，在浏览器设置里允许这个页面用麦克风再试。")
+        : voice.error === "audio-capture"
+          ? t("没找到可用的麦克风。")
+          : voice.error === "language-not-supported"
+            ? t("这个浏览器不支持当前对话语言的语音识别。")
+            : voice.error === "generic"
+              ? t("语音识别出了点问题，再点一次麦克风试试。")
+              : "";
+  const micMessage = voice.recording ? "" : voiceErrorText || micNote;
   return (
     <div className="relative">
       <label className="sr-only" htmlFor={id}>
         {label}
       </label>
-      <textarea
-        id={id}
-        ref={inputRef}
-        {...FIELDS.postDiscussion.body}
-        value={text}
-        disabled={disabled}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            onEscape();
-            return;
+      {/* 识别出错/框满的提示悬浮在输入框上方、不占布局，同面板
+          notice 口径，不推面板高度。 */}
+      {micMessage && (
+        <p
+          role="status"
+          className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm text-[var(--dim)] shadow-[0_6px_20px_rgba(16,22,35,0.28)]"
+        >
+          {micMessage}
+        </p>
+      )}
+      {/* 一行紧凑：麦克风、输入、发送同一行同框，items-end 让
+          输入多行长高时两枚图标贴底；聚焦的细金线亮在整框上。 */}
+      <div className="flex items-end gap-1.5 rounded-[24px] border border-[var(--border)] bg-[var(--bg)] p-1.5 transition-colors focus-within:border-[color-mix(in_srgb,var(--gold)_55%,transparent)]">
+        {micSupported && (
+          <button
+            type="button"
+            aria-label={voice.recording ? t("结束录音") : t("语音输入")}
+            aria-pressed={voice.recording}
+            disabled={disabled}
+            onClick={() => {
+              setMicNote("");
+              voiceRef.current?.toggle();
+            }}
+            className={`flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-full border disabled:opacity-40 ${
+              voice.recording
+                ? "border-transparent bg-[var(--brick)] text-white"
+                : "border-[var(--border)] text-[var(--gold)]"
+            }`}
+          >
+            <Icon d={ICONS.mic} size={17} />
+          </button>
+        )}
+        <textarea
+          id={id}
+          ref={inputRef}
+          {...FIELDS.postDiscussion.body}
+          value={text}
+          disabled={disabled}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              onEscape();
+              return;
+            }
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing &&
+              e.keyCode !== 229 &&
+              text.trim()
+            ) {
+              e.preventDefault();
+              onSend(text.trim());
+            }
+          }}
+          placeholder={
+            voice.recording ? voice.interim || t("在听你说…") : placeholder
           }
-          if (
-            e.key === "Enter" &&
-            !e.shiftKey &&
-            !e.nativeEvent.isComposing &&
-            e.keyCode !== 229 &&
-            text.trim()
-          ) {
-            e.preventDefault();
-            onSend(text.trim());
-          }
-        }}
-        placeholder={placeholder}
-        rows={1}
-        className="block max-h-[176px] w-full resize-none overflow-y-auto rounded-[22px] border border-[var(--border)] bg-[var(--bg)] px-4 pb-[52px] pt-3 text-[15px] leading-[1.5] outline-none [field-sizing:content] placeholder:text-[var(--dim)]"
-      />
-      <button
-        type="button"
-        aria-label={sendLabel}
-        disabled={!hasText || sendDisabled}
-        onClick={() => onSend(text.trim())}
-        className="absolute bottom-2 right-2 flex h-[38px] w-[38px] items-center justify-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] disabled:opacity-40"
-      >
-        <Icon d={ICONS.send} size={17} />
-      </button>
+          rows={1}
+          className="block max-h-[144px] min-w-0 flex-1 resize-none overflow-y-auto border-0 bg-transparent px-1.5 py-[7px] text-[15px] leading-[1.5] outline-none placeholder:text-[var(--dim)]"
+        />
+        <button
+          type="button"
+          aria-label={sendLabel}
+          disabled={!hasText || sendDisabled}
+          onClick={() => onSend(text.trim())}
+          className="flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] disabled:opacity-40"
+        >
+          <Icon d={ICONS.send} size={17} />
+        </button>
+      </div>
     </div>
   );
 });
-
 function visibleFeedContext(): { visible: string[]; visibleThreadIds: number[] } {
   const visible: string[] = [];
   const visibleThreadIds: number[] = [];
@@ -4861,6 +5341,7 @@ function discussionRowEqual(a: DiscussionRow, b: DiscussionRow): boolean {
       a.draftTitle === b.draftTitle &&
       a.postedThreadId === b.postedThreadId &&
       a.annotationFloor === b.annotationFloor &&
+      a.annotationSummary === b.annotationSummary &&
       a.turnId === b.turnId &&
       a.moreComing === b.moreComing &&
       a.createdAt === b.createdAt)
@@ -4935,11 +5416,15 @@ function supplementPending(
 
 const FeedChat = memo(function FeedChat({
   tabLabel,
+  sourceLabel,
   onUiAction,
   onOpenThread,
   onOpenChange,
 }: {
   tabLabel: string;
+  // 当前来源筛选的名字，随 pageContext 带给她（切来源前知道
+  // 现在在哪一份）。
+  sourceLabel: string;
   onUiAction: (action: UiAction) => void;
   onOpenThread: (bbsId: number, seed?: ThreadSeed) => void;
   onOpenChange: (open: boolean) => void;
@@ -5139,12 +5624,15 @@ const FeedChat = memo(function FeedChat({
   useEffect(() => {
     if (data) displayedChatRef.current = data;
   }, [data]);
-  // 她回复里带的结构化界面命令，轮询到执行一次；打开帖子先收面板，
-  // 切页签面板留着，下一句的页面上下文自然是新页签。
+  // 她回复里带的结构化界面命令，轮询到执行一次；进帖类（打开
+  // 帖子/跳楼/直达评注/译某楼）先收面板，切页签/切来源/滚卡/
+  // 打开画像面板留着，下一句的页面上下文自然是新样子。
   useExecuteUiActions(data?.discussion, (action) => {
     if (
       action.type === "open_thread" ||
-      (action.type === "jump_floor" && action.threadId !== undefined)
+      (action.type === "jump_floor" && action.threadId !== undefined) ||
+      (action.type === "open_annotation" && action.threadId !== undefined) ||
+      (action.type === "translate_floor" && action.threadId !== undefined)
     ) {
       setOpen(false);
     }
@@ -5283,7 +5771,7 @@ const FeedChat = memo(function FeedChat({
       api.postDiscussion({
         bbsId: 0,
         body,
-        pageContext: { tab: tabLabel, ...visibleFeedContext() },
+        pageContext: { tab: tabLabel, source: sourceLabel, ...visibleFeedContext() },
       }),
     onSuccess: (result, body) => {
       const click = sendClickRef.current;
@@ -5449,6 +5937,16 @@ const FeedChat = memo(function FeedChat({
     },
     [onOpenThread],
   );
+  // 气泡里帖子引用标记 [[帖…]] 点开：收面板，转同一套界面
+  // 命令直达帖子/那楼/最新评注。引用恒定，气泡 memo 不陪跑。
+  const openThreadRef = useCallback(
+    (ref: ThreadRef) => {
+      setFabAnimate(true);
+      setOpen(false);
+      onUiAction(threadRefAction(ref));
+    },
+    [onUiAction],
+  );
 
   if (!open) {
     return (
@@ -5535,6 +6033,9 @@ const FeedChat = memo(function FeedChat({
         >
           <MountLog component="feed_chat_panel" bbsId={0} />
           <div className="flex shrink-0 items-center gap-3 px-4 pb-1 pt-3.5">
+            {/* 面板头左头像加名字（2026-12-29 他定版）：不每条气泡
+                都带头像，尺寸与评注框一致；收起缩成名字旁一枚 ∨，
+                整行是收起钮。帖内面板同口径。 */}
             <div className="min-w-0 flex-1">
               <button
                 type="button"
@@ -5542,9 +6043,13 @@ const FeedChat = memo(function FeedChat({
                 aria-expanded={open}
                 aria-controls="feed-chat-panel"
                 aria-label={t("收起聊天")}
-                className="whitespace-nowrap px-0.5 py-1 text-left font-serif text-[17px] font-semibold leading-tight"
+                className="flex items-center gap-2.5 whitespace-nowrap px-0.5 py-1 text-left font-serif text-[17px] font-semibold leading-tight"
               >
-                {t("收起聊天")} <span aria-hidden className="text-[13px] text-[var(--gold)]">⌄</span>
+                <Avatar name={deployment.museName} seed="muse" size={26} />
+                <span>
+                  {deployment.museName}{" "}
+                  <span aria-hidden className="text-[13px] text-[var(--gold)]">∨</span>
+                </span>
               </button>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -5588,6 +6093,7 @@ const FeedChat = memo(function FeedChat({
               onDraftChanged={invalidate}
               setNotice={setNotice}
               onOpenThread={openPostedThread}
+              onOpenThreadRef={openThreadRef}
               thinking={thinking}
             />
           </div>
@@ -5618,6 +6124,10 @@ const FeedChat = memo(function FeedChat({
               sendDisabled={thinking || send.isPending || reviseDraft.isPending}
               sendLabel={effectiveReviseDraftId ? t("发送改稿意见") : t("发送")}
               visible={open}
+              herLastText={
+                [...messages].reverse().find((m) => m.author === "muse" && m.kind === "chat")
+                  ?.body ?? ""
+              }
               handleRef={composerRef}
               onSend={onComposerSend}
               onEscape={onComposerEscape}
@@ -5779,6 +6289,7 @@ const PostFloors = memo(function PostFloors({
   onToggleFavorite,
   onChooseLang,
   onJumpFloor,
+  onOpenThreadRef,
 }: {
   posts: ThreadData["posts"];
   // 评注按锚点楼号分组（ThreadView 算好：锚点楼不在已显示楼层
@@ -5795,6 +6306,7 @@ const PostFloors = memo(function PostFloors({
   onToggleFavorite: (floor: number) => void;
   onChooseLang: (floor: number, choice: "orig" | "trans") => void;
   onJumpFloor: (floor: number) => void;
+  onOpenThreadRef: (ref: ThreadRef) => void;
 }) {
   return (
     <>
@@ -5820,18 +6332,50 @@ const PostFloors = memo(function PostFloors({
             />
             {/* 评注挂在这楼下面：缩进对齐楼层正文（头像列宽），
                 与信息流卡片评注同款实底框，楼号引用照样可点跳楼。
-                评注与这楼之间不加横线，线只在这一组底下、隔开
-                下一楼。 */}
+                逐楼短评与这楼之间不加横线，线只在这一组底下、
+                隔开下一楼；批总结例外（2026-12-29 他定）：前面
+                一条通栏淡线区隔——比帖子本身的分割线还淡，不抢
+                正文；线左右顶满、与帖子分割线同宽对齐（负边距
+                抵掉容器 px-4），缩在里面会被读成上面那楼的批注。
+                线是连续的一条，中间向下折成 v 形再连回，
+                表示收束上文这一批，不再断开加独立符号。框体与
+                逐楼短评同款实底无边，区隔只靠这条线。批总结只
+                认跨两楼以上的批，单楼评注不带线（服务端标记）。 */}
             {annotations && annotations.length > 0 && (
               <div className="space-y-2 border-b border-[var(--border)] px-4 pb-3.5">
                 {annotations.map((msg) => (
-                  <div key={msg.id} className="ml-[46px]">
-                    <AnnotationBubble
-                      msg={msg}
-                      maxFloor={maxFloor}
-                      highlighted={highlightedAnnotation === msg.id}
-                      onJumpFloor={onJumpFloor}
-                    />
+                  <div key={msg.id}>
+                    {msg.annotationSummary && (
+                      <div
+                        aria-hidden="true"
+                        className="-mx-4 mb-2.5 mt-1.5 flex items-start"
+                      >
+                        <span className="h-px flex-1 bg-[color-mix(in_srgb,var(--border)_50%,transparent)]" />
+                        <svg
+                          width="16"
+                          height="7"
+                          viewBox="0 0 16 7"
+                          className="shrink-0"
+                        >
+                          <path
+                            d="M0 0.5 L8 6.5 L16 0.5"
+                            fill="none"
+                            stroke="color-mix(in srgb, var(--border) 50%, transparent)"
+                            strokeWidth="1"
+                          />
+                        </svg>
+                        <span className="h-px flex-1 bg-[color-mix(in_srgb,var(--border)_50%,transparent)]" />
+                      </div>
+                    )}
+                    <div className="ml-[46px]">
+                      <AnnotationBubble
+                        msg={msg}
+                        maxFloor={maxFloor}
+                        highlighted={highlightedAnnotation === msg.id}
+                        onJumpFloor={onJumpFloor}
+                        onOpenThreadRef={onOpenThreadRef}
+                      />
+                    </div>
                   </div>
                 ))}
               </div>
@@ -6266,7 +6810,7 @@ const ThreadView = memo(function ThreadView({
   const [releasedForId, setReleasedForId] = useState<number | null>(null);
   // 聊天浮坞在帖子页右下角：收起时只剩一枚漂浮的头像圆钮，
   // 不占帖子；点它展开讨论串与整宽输入框盖在帖子上，帖子滚动位置
-  // 原地不动。点面板头「收起聊天 ⌄」或点聊天界面之外收回头像钮。
+  // 原地不动。点面板头头像名字 ∨ 或点聊天界面之外收回头像钮。
   const [chatOpen, setChatOpen] = useState(() =>
     restored
       ? storageGet(`muse-cha-shui-jian:chat-open:${bbsId}`) === "1"
@@ -6434,6 +6978,12 @@ const ThreadView = memo(function ThreadView({
   // 这两个等待状态判定整份生效，见下方 data 推导）。
   const [pendingJump, setPendingJump] = useState<number | null>(null);
   const [pendingBottom, setPendingBottom] = useState(false);
+  // 直达评注待落点：评注锚点楼还没画出来（分段之外/楼未齐）
+  // 先记下，扩段/补楼落地后 layout effect 画之前落到评注本身。
+  const [pendingAnnotation, setPendingAnnotation] = useState<{
+    annotationId: number;
+    floor: number;
+  } | null>(null);
   // 跳到底部钮（仓库 b0728f0）：离底部还远、聊天收起时，头像上方
   // 出现一枚 ↓，点一下直达最后一楼。接近底部（600px 内）就收起，
   // 不挡正读的楼。
@@ -6792,6 +7342,7 @@ const ThreadView = memo(function ThreadView({
         (refreshing !== null && refreshingDone(refreshing, incoming)) ||
         waitingForTarget ||
         pendingJump !== null ||
+        pendingAnnotation !== null ||
         pendingBottom;
       const result = mergeThreadSnapshot(displayedThreadRef.current, incoming, {
         awaitedLanding,
@@ -6897,7 +7448,7 @@ const ThreadView = memo(function ThreadView({
     }
     return prefix;
   }, [data?.posts, paperExcerpt, floorLangChoice, showAllCached]);
-  // 评注分组到楼：锚点是它覆盖的那批楼的最后一楼，摆在那楼下
+  // 评注分组到楼：每条评注挂它评的那一楼，摆在那楼下
   // 面。锚点楼不在已显示楼层里（25ch 中间楼没拉、楼层未齐只画
   // 连续段）挂它下面最近的已显示楼；锚点还在已显示范围之后且
   // 楼没齐先不摆，楼补齐整份生效时自然出现；楼已齐锚点却超过
@@ -6946,14 +7497,30 @@ const ThreadView = memo(function ThreadView({
   }, [visiblePosts.length, chatOpen, bbsId]);
   // 她回复里带的结构化界面命令，轮询到执行一次（仓库 b35289b）。
   // 跳本帖某楼（仓库 19ccfda）在这里收起聊天跳楼高亮，跳别帖的
-  // 交给上层打开那帖落到该楼。jumpToPost 定义在下面，用 ref 转。
+  // 交给上层打开那帖落到该楼；直达本帖评注、译本帖某楼同样在
+  // 这里办（收起聊天落评注/译好跳楼），跨帖的交上层。三个
+  // 落点函数定义在下面，用 ref 转。
   const jumpToPostRef = useRef<(floor: number) => void>(() => {});
+  const jumpToAnnotationRef = useRef<
+    (annotationId?: number, floor?: number) => void
+  >(() => {});
+  const translateFloorRef = useRef<(floor: number) => void>(() => {});
   useExecuteUiActions(data?.discussion, (action) => {
     if (
       action.type === "jump_floor" &&
       (action.threadId === undefined || action.threadId === bbsId)
     ) {
       jumpToPostRef.current(action.floor);
+    } else if (
+      action.type === "open_annotation" &&
+      (action.threadId === undefined || action.threadId === bbsId)
+    ) {
+      jumpToAnnotationRef.current(action.annotationId, action.floor);
+    } else if (
+      action.type === "translate_floor" &&
+      (action.threadId === undefined || action.threadId === bbsId)
+    ) {
+      translateFloorRef.current(action.floor);
     } else {
       if (action.type === "withdraw_consensus") {
         // 服务端已撤（仓库 2845dab）：清本地刚存标记、刷新本帖
@@ -7087,7 +7654,7 @@ const ThreadView = memo(function ThreadView({
     visibleDiscussionCount > seenDiscussionCountRef.current;
 
   // 引用稳定，聊天滚动 effect 只在真有新消息时跑，轮询不拽滚动。
-  // 聊天框只留真聊天与草稿卡：评注在它覆盖的最后一楼下，
+  // 聊天框只留真聊天与草稿卡：评注逐楼挂在各自楼下，
   // action 行是界面命令，都不进聊天历史。
   const chatMessages = useMemo(
     () =>
@@ -7519,6 +8086,51 @@ const ThreadView = memo(function ThreadView({
     setPendingJump(number);
   };
   jumpToPostRef.current = jumpToPost;
+  // 直达本帖评注（聊天命令/引用标记）：收起聊天，落到评注本身
+  // 并高亮，同信息流点评注进来的落点。annotationId 省略落最新
+  // 一条；这帖还没评注就照实说一句，不假装落到了。锚点楼还没
+  // 画出来先扩段/补楼，pendingAnnotation 在 layout effect 里
+  // 画之前落位（同 pendingJump 口径）。
+  const jumpToAnnotation = (annotationId?: number, floor?: number) => {
+    const annotations = (data?.discussion ?? []).filter(
+      (m) => m.kind === "annotation",
+    );
+    const row = annotationId
+      ? annotations.find((m) => m.id === annotationId)
+      : annotations[annotations.length - 1];
+    if (!row) {
+      setNotice(t("这帖还没有评注。"));
+      return;
+    }
+    if (chatOpen) closeChat();
+    else setChatOpen(false);
+    const anchorFloor =
+      floor ?? row.annotationFloor ?? data?.card?.annotationFloor ?? 1;
+    landingRef.current = {
+      floor: anchorFloor,
+      annotationId: row.id,
+      top: null,
+      userMoved: false,
+      pending: true,
+    };
+    storageSet(landingMovedKey(anchorFloor), null);
+    if (document.getElementById(`annotation-${row.id}`)) {
+      if (landOnAnnotation(row.id, anchorFloor))
+        setHighlightedAnnotation(row.id);
+      return;
+    }
+    if (!data?.posts.some((p) => p.number === anchorFloor)) {
+      setPendingAnnotation({ annotationId: row.id, floor: anchorFloor });
+      setWaitingForTarget(true);
+      setNotice(t("拉最新楼中…"));
+      fetchPosts.mutate();
+      return;
+    }
+    if (anchorFloor > shownFloors) setShownFloors(segmentFor(anchorFloor));
+    setRevealCached(true);
+    setPendingAnnotation({ annotationId: row.id, floor: anchorFloor });
+  };
+  jumpToAnnotationRef.current = jumpToAnnotation;
   useLayoutEffect(() => {
     if (pendingJump === null || !data) return;
     if (data.posts.some((p) => p.number === pendingJump)) {
@@ -7546,6 +8158,39 @@ const ThreadView = memo(function ThreadView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingJump, data, shownFloors, revealCached, effectiveShownFloors]);
+  useLayoutEffect(() => {
+    if (pendingAnnotation === null || !data) return;
+    const { annotationId, floor } = pendingAnnotation;
+    if (document.getElementById(`annotation-${annotationId}`)) {
+      setPendingAnnotation(null);
+      setWaitingForTarget(false);
+      if (
+        !landingRef.current?.userMoved &&
+        landOnAnnotation(annotationId, floor)
+      ) {
+        setHighlightedAnnotation(annotationId);
+      }
+      return;
+    }
+    if (data.posts.some((p) => p.number === floor)) {
+      // 锚点楼到了、评注还没画出来（连续段之外）：扩段打开
+      // 全貌，下一帧提交再落。
+      if (floor > shownFloors) setShownFloors(segmentFor(floor));
+      if (!revealCached) setRevealCached(true);
+      return;
+    }
+    if (data.postsComplete) {
+      // 整串齐了锚点楼却不在（楼被删）：评注挂最后一楼下，
+      // 元素在就落它，不在就停下说明。
+      setPendingAnnotation(null);
+      setWaitingForTarget(false);
+      if (landingRef.current) {
+        landingRef.current = { ...landingRef.current, pending: false };
+      }
+      setNotice(t("这条评注挂的那楼不在了。"));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAnnotation, data, shownFloors, revealCached, effectiveShownFloors]);
   // 停到当前已加载底部（↓ 点下那一刻与新楼到达跟随共用）：
   // 不是最后一楼的开头，单楼长文点 ↓ 不等于回开头。落点锚记
   // 已渲的最后一楼；楼还没齐锚保持 pending，保位 effect 不
@@ -7734,6 +8379,28 @@ const ThreadView = memo(function ThreadView({
     (floor: number) => jumpToPostRef.current(floor),
     [],
   );
+  // 译本帖某楼（聊天命令）：同点那楼「翻译」一口径——没译全
+  // 现在译、译全切译文显示——再收起聊天落到那楼看。
+  translateFloorRef.current = (floor: number) => {
+    onChooseFloorLang(floor, "trans");
+    jumpToPostRef.current(floor);
+  };
+  // 气泡/评注里帖子引用标记 [[帖…]] 点开：本帖的楼/评注就地
+  // 落（同 #N 楼口径），别帖的转界面命令交上层打开。引用恒定
+  // 转 ref，气泡与评注 memo 不陪跑。
+  const openThreadRefRef = useRef<(ref: ThreadRef) => void>(() => {});
+  openThreadRefRef.current = (ref: ThreadRef) => {
+    if (ref.threadId === bbsId) {
+      if (ref.annotation) jumpToAnnotationRef.current();
+      else jumpToPostRef.current(ref.floor ?? 1);
+      return;
+    }
+    onUiAction(threadRefAction(ref));
+  };
+  const onOpenThreadRefStable = useCallback(
+    (ref: ThreadRef) => openThreadRefRef.current(ref),
+    [],
+  );
   // 订阅没带正文：只抓原文全文摆上，不顺手翻译。
   const fetchBody = useMutation({
     ...STAY_PUT_MUTATION,
@@ -7770,7 +8437,11 @@ const ThreadView = memo(function ThreadView({
     if (
       thread.data.discussion.some(
         (m) => m.kind === "annotation" && m.createdAt >= annotationWaitSince,
-      )
+      ) ||
+      // 整篇/这批无价值不写评注：没有评注行回来，服务端
+      // pending 与 needed 都落下就是评完了，清账停轮询，
+      // 不等十分钟窗口过期。
+      (!thread.data.annotationPending && !thread.data.annotationNeeded)
     ) {
       setAnnotationWaitSince(null);
     }
@@ -8185,6 +8856,7 @@ const ThreadView = memo(function ThreadView({
             onToggleFavorite={onToggleFloorFavorite}
             onChooseLang={onChooseFloorLang}
             onJumpFloor={onJumpFloorStable}
+            onOpenThreadRef={onOpenThreadRefStable}
           />
         </section>
         {thread.error && !data && (
@@ -8318,8 +8990,10 @@ const ThreadView = memo(function ThreadView({
               <MountLog component="thread_chat_panel" bbsId={bbsId} />
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="flex shrink-0 items-center gap-3 px-4 pb-1 pt-3.5">
-                    {/* 标题本身即收起钮，措辞直白（仓库 ed5b612）：
-                        点「收起聊天 ⌄」收回漂浮头像钮。 */}
+                    {/* 面板头左头像加名字（2026-12-29 他定版）：不
+                        每条气泡都带头像，尺寸与评注框一致；收起缩
+                        成名字旁一枚 ∨，整行是收起钮，点它收回漂浮
+                        头像钮。 */}
                     <div className="min-w-0 flex-1">
                       <button
                         type="button"
@@ -8327,9 +9001,13 @@ const ThreadView = memo(function ThreadView({
                         aria-expanded={chatOpen}
                         aria-controls="thread-chat-panel"
                         aria-label={t("收起聊天")}
-                        className="whitespace-nowrap px-0.5 py-1 text-left font-serif text-[17px] font-semibold leading-tight"
+                        className="flex items-center gap-2.5 whitespace-nowrap px-0.5 py-1 text-left font-serif text-[17px] font-semibold leading-tight"
                       >
-                        {t("收起聊天")} <span aria-hidden className="text-[13px] text-[var(--gold)]">⌄</span>
+                        <Avatar name={deployment.museName} seed="muse" size={26} />
+                        <span>
+                          {deployment.museName}{" "}
+                          <span aria-hidden className="text-[13px] text-[var(--gold)]">∨</span>
+                        </span>
                       </button>
                     </div>
                     {/* MuseBBS 与 25ch 帖内拟回复；报刊文章拟新帖。 */}
@@ -8363,8 +9041,8 @@ const ThreadView = memo(function ThreadView({
                     {/* Muse的气泡整宽，与稿件框、输入框同一条边线
                         （仓库 0ceb9a5）：不再留头像列顶窄内容，
                         代码块随气泡整宽。主人气泡仍靠右限宽。聊天
-                        只留真聊天与草稿卡；评注不在这里，落在它
-                        覆盖的那批楼的最后一楼下。 */}
+                        只留真聊天与草稿卡；评注不在这里，逐楼
+                        挂在各自楼下。 */}
                     <DiscussionList
                       logBbsId={bbsId}
                       messages={chatMessages}
@@ -8384,6 +9062,7 @@ const ThreadView = memo(function ThreadView({
                       onSaveConsensus={saveConsensus}
                       maxFloor={card?.postsCount}
                       onJumpFloor={jumpToPostStable}
+                      onOpenThreadRef={onOpenThreadRefStable}
                       reviseDraftId={effectiveReviseDraftId}
                       onRevise={toggleRevise}
                       onDraftChanged={invalidateThread}
@@ -8406,10 +9085,10 @@ const ThreadView = memo(function ThreadView({
                     {notice}
                   </p>
                 )}
-                {/* 整宽大框，与稿件框同宽、左右与讨论区对齐：发送钮
-                    收进框内右下角，输入区底部留白避开按钮；框里不放
-                    头像，收起走面板头的标题，收起后只剩漂浮头像钮。
-                    文字状态在 ChatComposer 里，打字只动输入框本身。 */}
+                {/* 一行紧凑框，左右与讨论区对齐：麦克风、输入、发送
+                    同一行，多行向上长高图标贴底；框里不放头像，收起
+                    走面板头的标题，收起后只剩漂浮头像钮。文字状态在
+                    ChatComposer 里，打字只动输入框本身。 */}
                 <ChatComposer
                   id="discussion-input"
                   label={t("跟{muse}说")}
@@ -8429,6 +9108,11 @@ const ThreadView = memo(function ThreadView({
                   }
                   sendLabel={effectiveReviseDraftId ? t("发送改稿意见") : t("发送")}
                   visible={chatOpen}
+                  herLastText={
+                    [...(data?.discussion ?? [])]
+                      .reverse()
+                      .find((m) => m.author === "muse" && m.kind === "chat")?.body ?? ""
+                  }
                   handleRef={composerRef}
                   onSend={onComposerSend}
                   onEscape={onComposerEscape}
@@ -8471,6 +9155,7 @@ function DiscussionBody({
   onSaveConsensus,
   maxFloor,
   onJumpFloor,
+  onOpenThreadRef,
 }: {
   body: string;
   savedHints: Set<string>;
@@ -8478,6 +9163,7 @@ function DiscussionBody({
   onSaveConsensus: (hint: string) => void;
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
+  onOpenThreadRef?: (ref: ThreadRef) => void;
 }) {
   const parts = body.split(/```(?:\w+)?\n?/);
   return (
@@ -8493,7 +9179,11 @@ function DiscussionBody({
           />
         ) : part ? (
           <span key={i}>
-            {part.split(/\n{2,}/).map((para, j, paras) => {
+            {/* 帖子链接标记前后的空行先收掉再分段，链接与前后
+                正文同段连续排（代码块部分不走这里）。 */}
+            {joinThreadRefBreaks(part)
+              .split(/\n{2,}/)
+              .map((para, j, paras) => {
               // 裸段落：有一行以「共识：」开头（容忍引用/加粗）就从
               // 那行起成块给钮，前面引言照常排字；一段多条各给各的。
               const segments: { text: string; consensus: boolean }[] = [];
@@ -8530,6 +9220,7 @@ function DiscussionBody({
                           text={seg.text}
                           maxFloor={maxFloor}
                           onJumpFloor={onJumpFloor}
+                          onOpenThreadRef={onOpenThreadRef}
                         />
                         {k < segments.length - 1 || j < paras.length - 1 ? "\n\n" : ""}
                       </span>
@@ -9053,11 +9744,16 @@ function ProfilePanel({
       <div className="relative w-full max-w-2xl">
       <div
         ref={panelScrollerRef}
-        className="max-h-[92dvh] overflow-y-auto rounded-t-3xl bg-[var(--bg)] px-5 pb-safe pt-5 text-[var(--text)] sm:rounded-3xl"
+        className="max-h-[92dvh] overflow-y-auto rounded-t-3xl bg-[var(--bg)] px-5 pb-safe text-[var(--text)] sm:rounded-3xl"
       >
         {/* 底部留一截给 ↑↓ 浮钮，滚到底时不压住最后一块。 */}
         <div ref={panelContentRef} className="pb-24">
-        <div className="flex items-start gap-3">
+        {/* 面板头吸顶：内容拉到下面关闭钮也始终可见可点（他
+            2026-12-28 真机反馈拉下去 × 就没了）。负边距吃掉
+            滚动容器的 px，吸顶时整幅盖住从底下滚过去的
+            内容，底边一根细线分开；滚动容器不留 pt，免得
+            头部上方漏一条滚过去的内容。 */}
+        <div className="sticky top-0 z-10 -mx-5 flex items-start gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-5 pb-3 pt-5">
           <Avatar name={deployment.museName} seed="muse" size={44} />
           <div className="flex-1">
             <h2 className="font-serif text-xl font-semibold">{t("{muse}眼中的我们")}</h2>
@@ -9698,7 +10394,7 @@ function ProfilePanel({
 
 
         {/* 页面巡帖禁掉期间不摆「同步近况并巡帖」钮：近况与画像
-            跟每半小时定时巡帖一起同步（见 PAGE_PATROL_ENABLED）。 */}
+            跟每四小时定时巡帖一起同步（见 PAGE_PATROL_ENABLED）。 */}
         {PAGE_PATROL_ENABLED && (
           <button
             type="button"
