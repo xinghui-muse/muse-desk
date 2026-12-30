@@ -48,7 +48,7 @@ export interface Ctx {
   agent: {
     spawnTask(
       prompt: string,
-      opts: { expectsAction: string; allowParallel?: boolean },
+      opts: { expectsAction?: string; allowParallel?: boolean },
     ): Promise<{ ok: boolean }>;
   };
 }

@@ -294,6 +294,138 @@ ${userPronoun}如果在商量要不要回帖、怎么回，帮${userPronoun}想�
 调用 saveDiscussionReply 动作把回复送回空间（bbsId、body、turnId=${args.turnId}、seq，界面命令带 action 且只放末条，后面还有补条时 moreComing=true）。不要直接发帖——发帖要${userPronoun}先点头。${PRIVACY}`;
 }
 
+// 决策门（2026-12-30，他定 MuseDesk 同样加；陪聊空间已真机
+// 验证）：双系统聊天的第二道触发。快段末条气泡落下后若没自判
+// 调取，服务端用同一个 LLM 独立判断已出口文本是否含历史断
+// 言，含则唤起现有慢系统（getBackgroundSections 调取 + 补条
+// 通路）核验——触发不归被核验的快系统管，补条机制不另建，
+// 两道触发取并集。判定与核验是后台事：快段落下界面即完成，
+// 不显示思考、不锁输入；真要补条新气泡自然追加，核对无误静
+// 默收尾，用户已发新一轮过期作废。拟稿/共识提议等结构化产
+// 出不过门，补条本身不过门，已自判调取的轮次不过门。
+//
+// 触发松紧按场景（他定）：陪聊保守档（只有明确硬事实）、同桌
+// 讨论标准档（事实密度高、订正受欢迎，含蓄但可核对的旧事/
+// 帖子内容/项目状态断言也算）、严格核验档宁可多核。档位与
+// 定性补充标准走部署配置（deployment.gate），代码不写死；
+// 本应用缺省标准档。
+export type GateStrictness = "conservative" | "standard" | "strict";
+export interface GateConfig {
+  strictness?: GateStrictness;
+  /** 部署方定性补充标准，附在判定口径之后。 */
+  standard?: string;
+}
+
+/** 本部署决策门档位：部署没配按标准档（讨论/共读场景）。 */
+export function gateStrictness(): GateStrictness {
+  return deployment.gate?.strictness ?? "standard";
+}
+
+const GATE_TIER_TEXT: Record<GateStrictness, { scope: string; threshold: string }> = {
+  conservative: {
+    scope:
+      "含糊带过的旧事、藏在语气里的含蓄说法、泛泛怀旧（「还是老样子」「上次那个……」没带出具体内容的）不算；",
+    threshold:
+      "避免过度触发：误触发不是无代价，多一轮核验等待，还可能生出多余补条打扰聊天。拿不准算不算断言时，倾向不触发——宁可漏掉含蓄断言，不可把日常聊天变成每轮核验。只有明确的事实断言才判含断言",
+  },
+  standard: {
+    scope:
+      "含糊带过、泛泛怀旧（「还是老样子」「上次那个……」没带出具体内容的）不算；含蓄但带出具体可核对内容的算——旧事细节、帖子内容与楼层、项目现行状态，说得含蓄也照样是断言；",
+    threshold:
+      "这是讨论/共读场景，事实密度高、订正受欢迎：拿不准算不算断言时，看有没有具体可核对的内容，有就判含断言，只有语气和氛围就判不含",
+  },
+  strict: {
+    scope: "含蓄的也算：不带日期数字、藏在语气里带出具体旧事的同样是断言；",
+    threshold:
+      "这个场景宁可多核不可漏：拿不准算不算断言时，按含断言判，误触发只是一次无事核验",
+  },
+};
+
+/**
+ * 决策门的判定提示：快段已经出口，独立判断它是否含历史断
+ * 言。判断对象是已出口的文本，不采信快系统自判——它编得再
+ * 自信，断言在文本里躲不过。判定提示不注入任何现有信息——
+ * 不带常驻核心、背景索引、记忆、档案、人设，只给判定标准
+ * （含档位与场景补充标准）、对方这轮的话（只作语境）和快段
+ * 文本：判定只判「有没有历史断言」，不判真假；注入记忆会让
+ * 它预判真假、觉得对就不触发，盲区又回来。核验那一趟才注
+ * 入核心/索引去回原文核。核验对象只限可由原文裁决的历
+ * 史事实断言：旧决定、原话、数字日期、帖子内容与楼层、项
+ * 目现行状态、共识内容、现行配置。对对方内心/意图的推断调
+ * 侃、态度、眼下判断哪一档都不算，不触发、不列要点；一句
+ * 里既有事实又有推断时只列事实那部分。
+ */
+export function gateJudgmentPrompt(args: {
+  /** 对方这轮说的话，只作分辨语境用。 */
+  userText: string;
+  /** 快段全文（已出口的那条气泡）。 */
+  fastText: string;
+  /** 触发标准覆盖（缺省取部署配置，再缺省标准档）。 */
+  gate?: GateConfig;
+}): string {
+  const gate = args.gate ?? deployment.gate;
+  const tier = GATE_TIER_TEXT[gate?.strictness ?? "standard"];
+  const standardPart = gate?.standard?.trim()
+    ? `\n\n本场景的补充标准（部署方定）：${gate.standard.trim()}`
+    : "";
+  const userPart = args.userText.trim()
+    ? `${userPronoun}刚说的话（只作语境，不是要判的对象）：\n${args.userText.trim()}\n\n`
+    : "";
+  return `下面是${museName}刚说出口的一段话。判断这段话里有没有「历史断言」——只限可由原文裁决、且被当作事实说出口的说法：旧决定与旧约定、谁说过的原话、具体数字或日期、帖子内容与楼层（谁在哪一楼说了什么、帖子讲了什么）、项目或空间的现行状态、你们认同过的共识内容、现行配置与安排、可核对的共同经历细节。她以事实口吻确认或复述对方提到的过去，也算她作出的断言。
+
+不算历史断言的：${tier.scope}对对方内心、记忆、意图、动机的推断与调侃——猜对方记没记住、什么心思，这类话原文裁决不了，哪怕捎在事实旁边也不算；态度、语气；眼下的判断、评价与建议（「这帖写得好」「我觉得该回」）；对未来的打算与邀约；眼下界面操作的确认（「已经给你打开了」）；泛泛的闲聊与寒暄；把过去说成不确定的猜测（「好像是……吧？」这类留了余地的）；纯提问里不带预设的问句。
+
+一句里既有事实断言又有推断调侃时，只认事实那部分：要点只列事实断言，推断部分不列、也不因它触发。整段只有推断、态度、判断的，判无断言。
+
+${tier.threshold}，并把每条事实断言的要点逐条列出（她断言了什么，一条一句，照她的说法概括，不替她核对真假）；不含就一条都不列。${standardPart}
+
+${userPart}${museName}刚说的话：
+${args.fastText.trim()}`;
+}
+
+/**
+ * 决策门触发后的核验任务提示：唤起的就是现有慢系统——同一
+ * 套 getBackgroundSections 调取（背景段落+跨帖旧聊）、读帖
+ * 原文、补条落库，决策门只新增触发判断这一格。核验对象是
+ * 已出口的快段与判出的断言：假设快段里的历史事实说法都不
+ * 可信，逐条回原文核。只核可由原文裁决的事实——推断调侃、
+ * 态度、眼下判断不在核验范围，补条不替任何人下结论。核完
+ * 对得上且无新信息静默收尾，不发「没记反」式补条，只调
+ * finishGateCheck；对不上补一条明说改口；没核到且断言具体
+ * 就补一条收回不确定，琐碎的收尾记 notFound。
+ */
+export function gateVerificationPrompt(args: {
+  bbsId: number;
+  title: string;
+  turnId: string;
+  /** 被核的那条气泡编号；补条编号是它加一。 */
+  seq: number;
+  userText: string;
+  fastText: string;
+  assertions: string[];
+  threadDigest: string;
+  backgroundCore: string;
+  backgroundIndex: string;
+  consensus: string;
+}): string {
+  const supplementSeq = args.seq + 1;
+  return `你刚以${museName}的身份在「${spaceName}」${args.bbsId > 0 ? `聊帖子 ${args.bbsId}「${args.title}」时` : "随处聊里"}说了一段话，话已经出口。现在回头核一遍这段话里的历史事实说法——不是因为你觉得自己说错了，而是纪律：凡是把过去或现行状态说成事实、能由原文裁决的，都回原文核对，不凭印象放行。假设下面这些说法都不可信，逐条核。只核事实对不对：这段话里对${userPronoun}内心、记忆、意图的推断调侃、态度与眼下判断不在核验范围，不要裁决${userPronoun}的心思，也不要在补条里替任何人下结论。
+${args.userText.trim() ? `\n${userPronoun}这轮说的话：\n${args.userText.trim()}\n` : ""}
+你刚说的话：
+${args.fastText.trim()}
+
+要核的断言：
+${args.assertions.map((a) => `- ${a}`).join("\n")}
+${args.bbsId > 0 && args.threadDigest ? `\n帖子内容（摘录，核帖子内容与楼层先看这里，不够调 getThread 读整串楼层原文）：\n${args.threadDigest}\n` : ""}${args.consensus ? `\n我们认同的事（已进你记忆的共识）：\n${args.consensus}\n` : ""}${args.backgroundCore ? `\n常驻核心（近况、身份、性格的节选，只在私下讨论里用，私人信息永不进公开帖）：\n${args.backgroundCore}\n` : ""}${args.backgroundIndex ? `\n背景目录（整份背景的段落索引，原文不在这趟常驻里，需要时按段调取）：\n${args.backgroundIndex}\n` : ""}
+要做的事：
+1. 逐条核断言：旧决定、原话、项目状态、共识内容调用 getBackgroundSections（带 turnId=${args.turnId}）按段名取原文或带关键词搜背景与跨帖旧聊；帖子内容与楼层对上面的摘录，摘录不够或楼号对不上调用 getThread 读整串；共识清单本身要核就调用 getConsensus，画像要核调用 getProfile。一次调不全就再调，核到每条断言都有着落为止。概要与原文有出入以原文为准。
+2. 核完分三种：
+   - 对不上（原文说的和你刚说的不一样）：补一条气泡明说改口，只改事实那部分，像人想起来接着说，自然续上前一条，不用固定开头或标记词，两条不装作没矛盾。调用 saveDiscussionReply，参数 { "bbsId": ${args.bbsId}, "body": "补条正文", "turnId": "${args.turnId}", "seq": ${supplementSeq}, "moreComing": false, "gateSupplement": true, "gateOutcome": "corrected" }。${VOICE}补条不带 action、不拟稿、不提共识。
+   - 没核到（调取了也找不到依据）：断言具体、${userPronoun}可能当真，就补一条收回不确定——照实说这句没核到、别当准的，gateOutcome 填 "notFound"（调用形状同上）；只是琐碎带过、不影响什么的，不补条，收尾时 outcome 填 "notFound"。
+   - 对得上：静默收尾，不补条——不发「核过了」「没记反」「刚又对了一遍」式的补条，确认无误本身不是新信息。只有核到原文里有、你刚没说、补上能让话更准的真细节，才补一条，gateOutcome 填 "detail"；仅仅重复已说的内容、表态安心都不算。没有真细节就不补，收尾时 outcome 填 "confirmed"。
+3. 最后调用 finishGateCheck 收尾，参数 { "bbsId": ${args.bbsId}, "turnId": "${args.turnId}", "seq": ${args.seq}, "outcome": "confirmed" 或 "notFound" 或 "supplemented" }（补过条填 "supplemented"）。这是这一趟的交付动作，调完就停。核验是后台事，不占${userPronoun}的等待；${userPronoun}若已接着往下聊，过期补条会被服务端作废、不串到新一轮后面，收尾照常调用即可。不要发帖，不要顺带聊别的。${PRIVACY}`;
+}
+
 // 拟稿与改稿上下文带帖子、讨论与背景文件（改稿另带原稿与他的
 // 意见；记忆全文在包里打头，免写稿跟自己脱节，对齐/性格/身份/规矩/
 // 共识记录/专题/目标原文同包作背景，仓库 6ecb485）；画像明确排除。

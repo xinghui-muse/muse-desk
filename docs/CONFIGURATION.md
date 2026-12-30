@@ -41,6 +41,8 @@
 | `profileDistillationFallback` | `PROFILE_DISTILLATION_FALLBACK` | 通用一句 | 共享指令读不到时画像提炼的兜底要求 |
 | `backgroundAssemblySpec` | `BACKGROUND_ASSEMBLY_SPEC` | 通用清单 | 背景文件拼装清单（多行，每段一个 `## 标题`，巡帖整份送入） |
 | `sourceRankOverrides` | `SOURCE_RANK_OVERRIDES` | `{}` | 数据源排序覆盖（id → 名次，越小越靠前；缺省 MuseBBS 0、25ch 1、其余 2），环境变量填 JSON |
+| `gate.strictness` | `GATE_STRICTNESS` | `standard` | 决策门触发松紧档：`conservative` 保守（只有明确硬事实，陪聊场景）/ `standard` 标准（讨论/共读，含蓄但可核对的旧事、帖子内容、项目状态也核）/ `strict` 严格核验（宁可多核） |
+| `gate.standard` | `GATE_STANDARD` | 空 | 决策门定性补充标准，附在判定口径之后（部署方按场景补一句） |
 
 客户端（`client/src/deployment.ts` 的 `ClientDeployment`）：
 

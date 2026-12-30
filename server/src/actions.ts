@@ -21,7 +21,7 @@
 // 共享近况同步，一半是用户亲手定的，后者同步不动。
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import { deployment } from "./deployment";
@@ -31,6 +31,9 @@ import {
   discussionPrompt,
   draftPrompt,
   fetchThreadPrompt,
+  gateJudgmentPrompt,
+  gateStrictness,
+  gateVerificationPrompt,
   newPostDraftPrompt,
   patrolPrompt,
   quickPatrolPrompt,
@@ -2853,6 +2856,8 @@ async function deleteSourceCore(
     await db.delete(schema.posts).where(inArray(schema.posts.threadBbsId, ids));
     await db.delete(schema.favorites).where(inArray(schema.favorites.threadBbsId, ids));
     await db.delete(schema.discussions).where(inArray(schema.discussions.threadBbsId, ids));
+    // 决策门判定记录随讨论一起清（删轮/清空随轮清）。
+    await db.delete(schema.gateChecks).where(inArray(schema.gateChecks.threadBbsId, ids));
   }
   await db.delete(schema.threads).where(eq(schema.threads.source, id));
   const deleted = await db
@@ -5295,6 +5300,414 @@ async function fetchBackgroundSections(
   return { index, sections: picked, chatMatches, note };
 }
 
+// 决策门（2026-12-30，他定 MuseDesk 同样加，陪聊空间已真机
+// 验证；判定/核验提示在 prompts.ts）：双系统聊天的第二道触
+// 发。快段末条气泡落下后，若快系统没有自判调取（本轮没有先
+// 发 moreComing 气泡再补条），服务端用同一个 LLM 独立判断这
+// 段已出口的话是否含历史断言；含则唤起现有慢系统——同一套
+// getBackgroundSections 调取与补条通路，决策门只新增触发判
+// 断这一格。两道触发取并集：自判唤起 ∪ 决策门唤起。
+// 快段照常先落：落下即本轮界面完成，判定与核验是后台事，不
+// 占思考态、不锁输入（被判气泡 gatePending=1，界面静默轮询
+// 等可能的补条，补条到了自然追加，核对无误全程无感）；判无
+// 断言或判定失败就清掉，行为退回自判版，不阻塞不报错。用户
+// 在核验完成前在同一串发了新一轮，过期决策门作废（outcome
+// 记 expired、断言要点留痕），补条迟到直接丢弃、不串到新一
+// 轮后面。自判补条的等待（moreComing）保持思考态不变，只有
+// 决策门这条后台线不显示。补条本身带 gateSupplement 标记不
+// 再过门，防递归；拟稿/共识提议等结构化产出不过门；同一气
+// 泡重试按判定记录去重。判定与核验结果记 gate_checks 表，
+// 供日后统计触发率/误触发/漏判，界面不显示。
+type GateOutcome =
+  | "pending"
+  | "none"
+  | "supplemented"
+  | "confirmed"
+  | "notFound"
+  | "failed"
+  | "expired"
+  | "selfVerified";
+
+async function recordGateCheck(
+  ctx: Ctx,
+  check: {
+    bbsId: number;
+    turnId: string;
+    seq: number;
+    trigger: "self" | "gate" | "none" | "error";
+    assertions: string[];
+    strictness?: string;
+    judgedMs?: number;
+    outcome: GateOutcome;
+    supplementSeq?: number;
+    supplementKind?: "corrected" | "detail" | "notFound";
+  },
+) {
+  const db = ctx.db<typeof schema>();
+  const now = new Date();
+  const values = {
+    threadBbsId: check.bbsId,
+    turnId: check.turnId,
+    seq: check.seq,
+    trigger: check.trigger,
+    assertions: JSON.stringify(check.assertions),
+    strictness: check.strictness ?? null,
+    judgedMs: check.judgedMs ?? null,
+    outcome: check.outcome,
+    supplementSeq: check.supplementSeq ?? null,
+    supplementKind: check.supplementKind ?? null,
+    createdAt: now,
+    outcomeAt: check.outcome === "pending" ? null : now,
+  };
+  await db
+    .insert(schema.gateChecks)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [
+        schema.gateChecks.threadBbsId,
+        schema.gateChecks.turnId,
+        schema.gateChecks.seq,
+      ],
+      set: {
+        trigger: values.trigger,
+        assertions: values.assertions,
+        strictness: values.strictness,
+        judgedMs: values.judgedMs,
+        outcome: values.outcome,
+        supplementSeq: values.supplementSeq,
+        supplementKind: values.supplementKind,
+        outcomeAt: values.outcomeAt,
+      },
+    });
+}
+
+/** 更新某笔判定的核验结果；已作废（expired）的记录不被迟到
+ * 的核验收尾复活。返回是否真更新了。 */
+async function updateGateOutcome(
+  ctx: Ctx,
+  args: {
+    bbsId: number;
+    turnId: string;
+    seq: number;
+    outcome: GateOutcome;
+    supplementSeq?: number;
+    supplementKind?: "corrected" | "detail" | "notFound";
+  },
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [existing] = await db
+    .select({ outcome: schema.gateChecks.outcome })
+    .from(schema.gateChecks)
+    .where(
+      and(
+        eq(schema.gateChecks.threadBbsId, args.bbsId),
+        eq(schema.gateChecks.turnId, args.turnId),
+        eq(schema.gateChecks.seq, args.seq),
+      ),
+    );
+  if (!existing) return false;
+  if (existing.outcome === "expired" && args.outcome !== "expired") return false;
+  await db
+    .update(schema.gateChecks)
+    .set({
+      outcome: args.outcome,
+      ...(args.supplementSeq !== undefined
+        ? { supplementSeq: args.supplementSeq }
+        : {}),
+      ...(args.supplementKind !== undefined
+        ? { supplementKind: args.supplementKind }
+        : {}),
+      outcomeAt: new Date(),
+    })
+    .where(
+      and(
+        eq(schema.gateChecks.threadBbsId, args.bbsId),
+        eq(schema.gateChecks.turnId, args.turnId),
+        eq(schema.gateChecks.seq, args.seq),
+      ),
+    );
+  return true;
+}
+
+/** 清掉被判气泡的 gatePending（判定/核验收尾，界面停静默轮询）。 */
+async function clearGatePending(
+  ctx: Ctx,
+  bbsId: number,
+  turnId: string,
+  seq: number,
+) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.discussions)
+    .set({ gatePending: 0 })
+    .where(
+      and(
+        eq(schema.discussions.threadBbsId, bbsId),
+        eq(schema.discussions.turnId, turnId),
+        eq(schema.discussions.turnSeq, seq),
+      ),
+    );
+}
+
+/** turnId 是他的发言行 id（t<id>）；认不出返回 null。 */
+function gateTurnUserRowId(turnId: string): number | null {
+  const m = /^t(\d+)$/.exec(turnId);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * 这处决策门是否已被新对话 supersede：同一串里他已发更新的
+ * 一轮，或同轮已有更新的正式气泡（合并派发的响应）。作废的
+ * 兜底检查——postDiscussion 已主动 expire，这里挡判定/核验
+ * 与新一轮并发的竞态。
+ */
+async function gateSuperseded(
+  ctx: Ctx,
+  bbsId: number,
+  turnId: string,
+  seq: number,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const userRowId = gateTurnUserRowId(turnId);
+  if (userRowId !== null) {
+    const [newer] = await db
+      .select({ id: schema.discussions.id })
+      .from(schema.discussions)
+      .where(
+        and(
+          eq(schema.discussions.threadBbsId, bbsId),
+          eq(schema.discussions.author, "user"),
+          eq(schema.discussions.kind, "chat"),
+          gt(schema.discussions.id, userRowId),
+        ),
+      )
+      .limit(1);
+    if (newer) return true;
+  }
+  const bubbles = await db
+    .select({
+      turnSeq: schema.discussions.turnSeq,
+      gateSupplement: schema.discussions.gateSupplement,
+    })
+    .from(schema.discussions)
+    .where(
+      and(
+        eq(schema.discussions.threadBbsId, bbsId),
+        eq(schema.discussions.turnId, turnId),
+        eq(schema.discussions.kind, "chat"),
+      ),
+    );
+  return bubbles.some(
+    (b) => (b.turnSeq ?? 0) > seq && b.gateSupplement !== 1,
+  );
+}
+
+/**
+ * 他在同一串发了新一轮：此前在途的决策门判定/核验一律作
+ * 废，补条不得串到新一轮后面冒充新回复。判定还没落记录
+ * （判定调用在飞）的，gateSuperseded 在判定回来时兜底记
+ * expired；这里先清 gatePending 让界面停静默轮询。
+ */
+async function expirePendingGateChecks(ctx: Ctx, bbsId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .update(schema.gateChecks)
+    .set({ outcome: "expired", outcomeAt: new Date() })
+    .where(
+      and(
+        eq(schema.gateChecks.threadBbsId, bbsId),
+        eq(schema.gateChecks.outcome, "pending"),
+      ),
+    );
+  await db
+    .update(schema.discussions)
+    .set({ gatePending: 0 })
+    .where(
+      and(
+        eq(schema.discussions.threadBbsId, bbsId),
+        eq(schema.discussions.gatePending, 1),
+      ),
+    );
+}
+
+const gateJudgmentSchema = z.object({
+  hasHistoricalAssertion: z.boolean(),
+  assertions: z.array(z.string().trim().min(1).max(300)).max(6),
+});
+
+/**
+ * 跑决策门判定：快段气泡已落存、gatePending 已置 1。判无断
+ * 言/判定失败/已过期/核验没派出去都清 gatePending 静默降
+ * 级；判含断言且核验派出去则 gatePending 留着，界面静默轮
+ * 询等补条，finishGateCheck 或补条落地时清。返回这一笔的
+ * 去向（埋点与回存返回值用，界面不显示）。
+ */
+async function runDecisionGate(
+  ctx: Ctx,
+  args: { bbsId: number; turnId: string; seq: number; fastText: string },
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const strictness = gateStrictness();
+  const userRowId = gateTurnUserRowId(args.turnId);
+  const [userRow] =
+    userRowId !== null
+      ? await db
+          .select({ body: schema.discussions.body })
+          .from(schema.discussions)
+          .where(eq(schema.discussions.id, userRowId))
+      : [];
+  const [thread] =
+    args.bbsId > 0
+      ? await db
+          .select({ title: schema.threads.title, titleZh: schema.threads.titleZh })
+          .from(schema.threads)
+          .where(eq(schema.threads.bbsId, args.bbsId))
+      : [];
+  const startedAt = Date.now();
+  let judgment: z.infer<typeof gateJudgmentSchema>;
+  try {
+    judgment = await ctx.inference.complete(
+      // 判定不注入任何现有信息（核心/索引/记忆/档案/人设都
+      // 不带）：只给判定标准、他这轮的话与快段文本，只判有没
+      // 有断言、不判真假，免得预判真假把盲区带回来。核验那一
+      // 趟才注入核心/索引回原文核。
+      gateJudgmentPrompt({
+        userText: userRow?.body ?? "",
+        fastText: args.fastText,
+      }),
+      { schema: gateJudgmentSchema, timeout_secs: 20 },
+    );
+  } catch {
+    // 判定失败静默降级回自判版；判定期间已被新一轮作废的记
+    // expired 留痕，不改记失败。
+    const superseded = await gateSuperseded(
+      ctx,
+      args.bbsId,
+      args.turnId,
+      args.seq,
+    ).catch(() => false);
+    await recordGateCheck(ctx, {
+      bbsId: args.bbsId,
+      turnId: args.turnId,
+      seq: args.seq,
+      trigger: superseded ? "gate" : "error",
+      assertions: [],
+      strictness,
+      judgedMs: Date.now() - startedAt,
+      outcome: superseded ? "expired" : "failed",
+    }).catch(() => {});
+    await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+      () => {},
+    );
+    return superseded ? "expired" : "error";
+  }
+  const judgedMs = Date.now() - startedAt;
+  const assertions = judgment.assertions.map((a) => a.trim()).filter(Boolean);
+  const hasAssertion = judgment.hasHistoricalAssertion || assertions.length > 0;
+  if (!hasAssertion) {
+    await recordGateCheck(ctx, {
+      bbsId: args.bbsId,
+      turnId: args.turnId,
+      seq: args.seq,
+      trigger: "none",
+      assertions: [],
+      strictness,
+      judgedMs,
+      outcome: "none",
+    }).catch(() => {});
+    await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+      () => {},
+    );
+    return "none";
+  }
+  const checkAssertions = assertions.length
+    ? assertions
+    : [args.fastText.slice(0, 300)];
+  // 判定期间他已发新一轮：记 expired、断言要点留痕，不唤起
+  // 核验，补条不串轮。
+  if (await gateSuperseded(ctx, args.bbsId, args.turnId, args.seq)) {
+    await recordGateCheck(ctx, {
+      bbsId: args.bbsId,
+      turnId: args.turnId,
+      seq: args.seq,
+      trigger: "gate",
+      assertions: checkAssertions,
+      strictness,
+      judgedMs,
+      outcome: "expired",
+    }).catch(() => {});
+    await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+      () => {},
+    );
+    return "expired";
+  }
+  await recordGateCheck(ctx, {
+    bbsId: args.bbsId,
+    turnId: args.turnId,
+    seq: args.seq,
+    trigger: "gate",
+    assertions: checkAssertions,
+    strictness,
+    judgedMs,
+    outcome: "pending",
+  }).catch(() => {});
+  let dispatched = false;
+  try {
+    const [chatBackground, consensus, digest] = await Promise.all([
+      loadChatBackground(ctx),
+      distilledConsensusText(ctx, 6),
+      args.bbsId > 0
+        ? threadDigest(ctx, args.bbsId, 0, 4500)
+        : Promise.resolve(""),
+    ]);
+    const prompt = gateVerificationPrompt({
+      bbsId: args.bbsId,
+      title: thread?.titleZh ?? thread?.title ?? "",
+      turnId: args.turnId,
+      seq: args.seq,
+      userText: userRow?.body ?? "",
+      fastText: args.fastText,
+      assertions: checkAssertions,
+      threadDigest: digest,
+      backgroundCore: chatBackground.core,
+      backgroundIndex: chatBackground.index,
+      consensus,
+    });
+    // 拼提示期间他发了新一轮：作废，不唤起核验。
+    if (await gateSuperseded(ctx, args.bbsId, args.turnId, args.seq)) {
+      await updateGateOutcome(ctx, {
+        bbsId: args.bbsId,
+        turnId: args.turnId,
+        seq: args.seq,
+        outcome: "expired",
+      }).catch(() => {});
+      await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+        () => {},
+      );
+      return "expired";
+    }
+    const result = await ctx.agent.spawnTask(prompt, {
+      allowParallel: true,
+    });
+    dispatched = result.ok;
+  } catch {
+    dispatched = false;
+  }
+  if (!dispatched) {
+    await updateGateOutcome(ctx, {
+      bbsId: args.bbsId,
+      turnId: args.turnId,
+      seq: args.seq,
+      outcome: "failed",
+    }).catch(() => {});
+    await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+      () => {},
+    );
+    return "failed";
+  }
+  return "gate";
+}
+
 export const Actions = {
   getFeed: defineAction({
     description: "返回推荐流：推荐（按Muse打分排序，不收已收藏帖和自己发的帖——那两样在收藏/我的页签看）、最新、收藏、通知、我的五个页签的数据和巡帖状态，各页签一次返回 limit 张/条（缺省 20，底部「加载更多」每点一次加 20、上限 200，hasMore 报该页签还有没有没显示的；未读通知不被截掉）；推荐页卡片显示正式评挑出的最高分楼（正式评给整串打分也给每楼打分，bestFloor 带得分最高那楼的作者/楼号/正文/分数，没正式评为 null 显示主帖，落点通则不变：显示几楼进帖落几楼）；最新页按最后回复排、卡片显示最后一楼（作者/楼号/正文，缓存里真有才带 lastFloor；没有 lastFloor 为 null，卡片明说最后一楼还没拉回来并立即触发拉取，绝不拿主楼冒充）；收藏页一条收藏一张卡：收藏记楼号（缺省 0 楼=整帖，显示主帖落帖子头），收了具体某楼的卡显示那楼（favoriteEntryFloor/favoriteFloor）、进帖落那楼，同一帖可收藏多楼各一张卡；每张卡带 favoriteFloors 已收藏楼号清单，书签按卡片显示的那楼判亮。「通知」与「我的」分开（混在一起不好找）：通知页只放别人引用/回复的通知一条时间倒序流（内容全文不截取），没看过的 readLocal=false 标新引用/新回复，看过只摘标记、位置不变；「我的」只放自己的帖/回复。source 来源筛选管五个页签，通知与「我的」按所在帖子的来源过滤（MuseBBS 与 25ch 发过的各归各的，选报刊为空，未读数仍报总数）。",
@@ -5797,6 +6210,9 @@ export const Actions = {
           // 还有补条，界面等待态保持到末条落地或超时。
           turnId: z.string().nullable(),
           moreComing: z.boolean(),
+          // 决策门判定/核验在后台跑（标在被判的快段气泡上）：
+          // 界面静默轮询等可能的补条，不显示思考、不锁输入。
+          gatePending: z.boolean(),
           createdAt: z.number(),
         }),
       ),
@@ -5825,6 +6241,10 @@ export const Actions = {
       // 这帖楼层上次同步回来的时刻（仓库 4a69b17 加载最新楼）：
       // 客户端拉最新楼后轮询它，变大即落地，报新到几楼。
       syncedAt: z.number(),
+      // 整串现拉在途（fetchThread 派发账，3 分钟内）：目标楼
+      // 不在缓存时界面据此等现拉落地再下结论，不拿本地
+      // postsComplete（上次同步时的状态）误报「可能被删了」。
+      fetchPending: z.boolean(),
     }),
     async handler(ctx, args) {
       if (args.bbsId > 0) await repairBbsBase64(ctx);
@@ -5864,6 +6284,7 @@ export const Actions = {
             annotationSummary: r.annotationSummary === 1,
             turnId: r.turnId,
             moreComing: r.moreComing === 1,
+            gatePending: r.gatePending === 1,
             createdAt: r.createdAt.getTime(),
           })),
           annotationPending: false,
@@ -5878,6 +6299,7 @@ export const Actions = {
           savedHints: args.bbsId === 0 ? await savedConsensusHints(ctx, 0) : [],
           dismissedHints: args.bbsId === 0 ? await dismissedConsensusHints(ctx, 0) : [],
           syncedAt: 0,
+          fetchPending: false,
         };
       }
 
@@ -5994,6 +6416,7 @@ export const Actions = {
           annotationSummary: r.annotationSummary === 1,
           turnId: r.turnId,
           moreComing: r.moreComing === 1,
+          gatePending: r.gatePending === 1,
           createdAt: r.createdAt.getTime(),
         })),
         ...(await (async () => {
@@ -6021,6 +6444,12 @@ export const Actions = {
         savedHints: await savedConsensusHints(ctx, args.bbsId),
         dismissedHints: await dismissedConsensusHints(ctx, args.bbsId),
         syncedAt: thread.syncedAt,
+        fetchPending:
+          Date.now() -
+            (Number(
+              (await loadSetting(ctx, `fetch_requested:${args.bbsId}`)) ?? 0,
+            ) || 0) <
+          3 * 60_000,
       };
     },
   }),
@@ -6893,6 +7322,22 @@ export const Actions = {
             .values(values)
             .onConflictDoUpdate({ target: schema.notifications.bbsId, set: values }),
         );
+        // 通知指向的楼证明帖子至少长到那楼：帖子行 postsCount
+        // 还停在旧楼数时抬到通知楼号（只抬总数、不动已同步数），
+        // postsComplete 随即为假，进帖自动补楼/目标楼现拉才有
+        // 依据——以前通知同步不碰帖子行，通知指向 #14、帖子行
+        // 还记 13 楼且已同步 13，界面误判整串已齐、报「可能被
+        // 删了」，全程没向来源现拉核实（2026-12-30 他实况）。
+        if (n.postNumber > 0) {
+          statements.push(
+            db
+              .update(schema.threads)
+              .set({
+                postsCount: sql`max(${schema.threads.postsCount}, ${n.postNumber})`,
+              })
+              .where(eq(schema.threads.bbsId, n.threadBbsId)),
+          );
+        }
       }
       const existingMyPosts = args.myPosts.length
         ? new Map(
@@ -6933,6 +7378,17 @@ export const Actions = {
               set: values,
             }),
         );
+        // 同通知：自己发过的楼也证明帖子至少长到那楼，抬总数。
+        if (p.postNumber > 0) {
+          statements.push(
+            db
+              .update(schema.threads)
+              .set({
+                postsCount: sql`max(${schema.threads.postsCount}, ${p.postNumber})`,
+              })
+              .where(eq(schema.threads.bbsId, p.threadBbsId)),
+          );
+        }
       }
 
       const [first, ...rest] = statements;
@@ -7228,6 +7684,9 @@ export const Actions = {
           })
           .returning(),
       );
+      // 新一轮进来：同一串此前在途的决策门判定/核验作废，过期
+      // 补条不串到这一轮后面（判定记录记 expired 留痕）。
+      await expirePendingGateChecks(ctx, args.bbsId).catch(() => {});
       const nodStart = performance.now();
       const nodAt = Date.now();
       // 点头类只认主人（仓库 3859a60）：他亲手点按钮，或在聊天里明说，
@@ -7451,13 +7910,17 @@ export const Actions = {
   }),
 
   saveDiscussionReply: defineAction({
-    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版）/open_annotation{threadId?,annotationId?,floor?}（直达评注，省略帖号是当前帖、省略评注 id 落最新一条）/open_profile（打开用户画像/共识面板）/switch_source{source}（切来源筛选，source 写来源名或 id、全部写「全部」，服务端解析成规范 id）/scroll_feed{threadId}（信息流滚到某帖的卡并高亮）/translate_floor{floor,threadId?}（译某楼并落到那楼）/set_scoring_standard{text}（改评分标准，text 是改后的完整一段、空串恢复默认，存量分不重评下一趟生效）/update_profile{op,id?,kind?,text?,weight?}（画像增改删：op=add 带 kind+text、update/remove 带 id，编号先调 getProfile 看）/add_source{kind,url?,instruction?,name?}（加来源：kind=rss 带订阅 url 服务端真拉验证摆好同步，kind=search 带推荐指令 instruction 只是摆上桌下趟巡帖才搜）/toggle_source{source,enabled?,instruction?}（停用/启用来源或改搜索指令，source 写来源名或 id）/delete_source{source}（删来源连条目一起删、共识留着，MuseBBS 只能停用）/set_language{language}（切界面语言 zh/en/ja）/expire_consensus{op,id?,hint?,threadId?}（共识过期/恢复，op=expire/restore，id 先调 getConsensus 看或 hint 匹配），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus、拟稿/作废与配置类七条服务端直接执行，执行结果看返回的 actionOk（false 时 actionError 是原因，照实补一条说没成、别说已经改好）。点头类（发帖/存共识）与共识真删除不进 action，仍只归主人面板。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。",
+    description: "Muse把讨论回复送回空间，存进对应帖子的私密讨论串。他最后一句是界面操作、或商量拟稿时带结构化命令 action（仓库 b35289b，jump_floor 仓库 19ccfda，withdraw_consensus 仓库 2845dab，拟稿命令仓库 56c52cd）：open_thread{threadId}/switch_tab{tab}/back_to_feed/favorite{threadId,floor?}（收藏记楼号，缺省 0=整帖）/dismiss{threadId}/jump_floor{floor,threadId?}/withdraw_consensus{hint?,threadId?}/draft_reply{body,threadId?,quoteNumber?}（拟一版回复草稿随回复落地待点头，重拟新版自动作废旧版）/draft_new_post{board,title,body}（拟一版新帖草稿落当前讨论串，报刊文章页聊出观点就拟新帖发到 MuseBBS）/discard_draft{draftId?,threadId?}（作废待点头草稿，省略作废当前串最新一版）/open_annotation{threadId?,annotationId?,floor?}（直达评注，省略帖号是当前帖、省略评注 id 落最新一条）/open_profile（打开用户画像/共识面板）/switch_source{source}（切来源筛选，source 写来源名或 id、全部写「全部」，服务端解析成规范 id）/scroll_feed{threadId}（信息流滚到某帖的卡并高亮）/translate_floor{floor,threadId?}（译某楼并落到那楼）/set_scoring_standard{text}（改评分标准，text 是改后的完整一段、空串恢复默认，存量分不重评下一趟生效）/update_profile{op,id?,kind?,text?,weight?}（画像增改删：op=add 带 kind+text、update/remove 带 id，编号先调 getProfile 看）/add_source{kind,url?,instruction?,name?}（加来源：kind=rss 带订阅 url 服务端真拉验证摆好同步，kind=search 带推荐指令 instruction 只是摆上桌下趟巡帖才搜）/toggle_source{source,enabled?,instruction?}（停用/启用来源或改搜索指令，source 写来源名或 id）/delete_source{source}（删来源连条目一起删、共识留着，MuseBBS 只能停用）/set_language{language}（切界面语言 zh/en/ja）/expire_consensus{op,id?,hint?,threadId?}（共识过期/恢复，op=expire/restore，id 先调 getConsensus 看或 hint 匹配），服务端白名单校验后单独落 action 行，界面轮询到执行一次；withdraw_consensus、拟稿/作废与配置类七条服务端直接执行，执行结果看返回的 actionOk（false 时 actionError 是原因，照实补一条说没成、别说已经改好）。点头类（发帖/存共识）与共识真删除不进 action，仍只归主人面板。双系统多条气泡：同一轮每条带 turnId（任务里给的）与 seq（第几条，从 1 起），后面还有补条时 moreComing=true、末条 false 或省略；结构化命令与拟稿只放末条（moreComing 的条带了 action 服务端丢命令、回复照存）。同 turnId+seq 重试不重复落，返回 duplicate=true 与原行 id。决策门：聊天末条气泡落下后服务端独立判断是否含历史断言（已自判调取、拟稿/共识提议等结构化产出不过门），含则后台唤起慢系统核验，核验补条走同一动作带 gateSupplement=true 与 gateOutcome（corrected 改口/detail 补细节/notFound 没核到）、seq 是被核气泡加一，补条不再过门、不带 action；用户已发新一轮的过期补条被作废丢弃（返回 discarded=true）。普通回复不要带 gateSupplement。",
     request: z.object({
       bbsId: z.number().int(),
       body: z.string().trim().min(1).max(4000),
       turnId: z.string().trim().min(1).max(80).optional(),
       seq: z.number().int().min(1).max(8).optional(),
       moreComing: z.boolean().optional(),
+      // 决策门核验补条（核验任务专用）：gateOutcome 记补条
+      // 性质，补条本身不再过门、不带 action。
+      gateSupplement: z.boolean().optional(),
+      gateOutcome: z.enum(["corrected", "detail", "notFound"]).optional(),
       action: z
         .object({
           type: z.enum(UI_ACTION_TYPES),
@@ -7503,6 +7966,12 @@ export const Actions = {
       // 看得见原因、补一条照实说，不把没改成的说成改好了。
       actionOk: z.boolean().nullable(),
       actionError: z.string().nullable(),
+      // 决策门：discarded=true 是过期核验补条被作废丢弃（没落
+      // 库）；gate 记这一条的过门去向（self 已自判/gate 已唤起
+      // 核验/none 判无断言/error 判定失败降级/expired 已过期/
+      // supplement 补条落地），没过门为 null。界面不显示。
+      discarded: z.boolean(),
+      gate: z.string().nullable(),
     }),
     async handler(ctx, args) {
       const timing = chatTimingCollector();
@@ -7540,7 +8009,104 @@ export const Actions = {
             duplicate: true,
             actionOk: null,
             actionError: null,
+            discarded: false,
+            gate: null,
           };
+        }
+      }
+      // 决策门补条先认过期：他已在同一串发了新一轮、或这笔判
+      // 定已作废/已收尾，补条直接丢弃不落库、不串到新一轮后
+      // 面（判定记录留痕，收尾照常调用 finishGateCheck 即可）。
+      if (args.gateSupplement && args.turnId && args.seq) {
+        const [check] = await db
+          .select({ outcome: schema.gateChecks.outcome })
+          .from(schema.gateChecks)
+          .where(
+            and(
+              eq(schema.gateChecks.threadBbsId, args.bbsId),
+              eq(schema.gateChecks.turnId, args.turnId),
+              eq(schema.gateChecks.seq, args.seq - 1),
+            ),
+          );
+        const superseded = await gateSuperseded(
+          ctx,
+          args.bbsId,
+          args.turnId,
+          args.seq - 1,
+        );
+        if (!check || check.outcome !== "pending" || superseded) {
+          if (check?.outcome === "pending") {
+            await updateGateOutcome(ctx, {
+              bbsId: args.bbsId,
+              turnId: args.turnId,
+              seq: args.seq - 1,
+              outcome: "expired",
+            }).catch(() => {});
+          }
+          await clearGatePending(ctx, args.bbsId, args.turnId, args.seq - 1).catch(
+            () => {},
+          );
+          timing.mark("save_done", { meta: { gateDiscarded: true } });
+          await insertChatTiming(ctx, args.turnId, args.bbsId, "server", timing.events);
+          return {
+            id: 0,
+            actionId: null,
+            duplicate: false,
+            actionOk: null,
+            actionError: null,
+            discarded: true,
+            gate: "expired",
+          };
+        }
+      }
+      // 决策门过门计划（落库前定）：末条聊天气泡才过门——已自
+      // 判调取（本轮先发过 moreComing 气泡）记 self 不重复判；
+      // 拟稿命令/共识提议等结构化产出不过门；补条本身不过门；
+      // 已判过（重试）或后面已有更新气泡的旧气泡跳过。judge 的
+      // 气泡落库即置 gatePending，界面静默轮询、不显示思考。
+      let gatePlan: "self" | "judge" | null = null;
+      if (
+        !args.moreComing &&
+        !args.gateSupplement &&
+        args.turnId &&
+        args.seq &&
+        args.action?.type !== "draft_reply" &&
+        args.action?.type !== "draft_new_post" &&
+        extractConsensusProposals(args.body).length === 0
+      ) {
+        const turnBubbles = await db
+          .select({
+            turnSeq: schema.discussions.turnSeq,
+            moreComing: schema.discussions.moreComing,
+            gateSupplement: schema.discussions.gateSupplement,
+          })
+          .from(schema.discussions)
+          .where(
+            and(
+              eq(schema.discussions.threadBbsId, args.bbsId),
+              eq(schema.discussions.turnId, args.turnId),
+              eq(schema.discussions.kind, "chat"),
+            ),
+          );
+        const [priorCheck] = await db
+          .select({ seq: schema.gateChecks.seq })
+          .from(schema.gateChecks)
+          .where(
+            and(
+              eq(schema.gateChecks.threadBbsId, args.bbsId),
+              eq(schema.gateChecks.turnId, args.turnId),
+              eq(schema.gateChecks.seq, args.seq),
+            ),
+          );
+        if (
+          !priorCheck &&
+          !turnBubbles.some((b) => (b.turnSeq ?? 0) > (args.seq ?? 0))
+        ) {
+          gatePlan = turnBubbles.some(
+            (b) => b.moreComing === 1 && b.gateSupplement !== 1,
+          )
+            ? "self"
+            : "judge";
         }
       }
       const [row] = await timing.timed("save_inserted", () =>
@@ -7554,6 +8120,8 @@ export const Actions = {
             turnId: args.turnId ?? null,
             turnSeq: args.seq ?? null,
             moreComing: args.moreComing ? 1 : 0,
+            gateSupplement: args.gateSupplement ? 1 : 0,
+            gatePending: gatePlan === "judge" ? 1 : 0,
             createdAt: new Date(),
           })
           .returning(),
@@ -7575,12 +8143,17 @@ export const Actions = {
       // 结构化命令与拟稿只放末条：补条还没核完，命令先落了会
       // 让界面/草稿抢在结论前面。moreComing 的条带了 action
       // 服务端丢命令、回复照存，她在末条重新带。
-      let action = args.moreComing ? null : validateUiAction(args.action);
+      let action =
+        args.moreComing || args.gateSupplement
+          ? null
+          : validateUiAction(args.action);
       if (args.action && !action) {
         actionOk = false;
-        actionError = args.moreComing
-          ? "命令只放末条，这条没执行，末条重新带"
-          : "命令形状不合，没执行";
+        actionError = args.gateSupplement
+          ? "决策门补条不带命令，这条没执行"
+          : args.moreComing
+            ? "命令只放末条，这条没执行，末条重新带"
+            : "命令形状不合，没执行";
       }
       if (action) {
         let ok = true;
@@ -7830,12 +8403,106 @@ export const Actions = {
           ? [threadKey(draftThreadId)]
           : []),
       );
-      timing.mark("save_done", { meta: { duplicate: false } });
+      // 决策门在气泡与命令都落地后跑：判定是后台事，气泡先到
+      // 界面、本轮即完成，判定耗时不占思考态（gatePending 静默
+      // 轮询）；补条落地则记核验结果、清被核气泡的 gatePending。
+      let gate: string | null = null;
+      if (args.gateSupplement && args.turnId && args.seq) {
+        await updateGateOutcome(ctx, {
+          bbsId: args.bbsId,
+          turnId: args.turnId,
+          seq: args.seq - 1,
+          outcome: "supplemented",
+          supplementSeq: args.seq,
+          supplementKind: args.gateOutcome ?? "corrected",
+        }).catch(() => {});
+        await clearGatePending(ctx, args.bbsId, args.turnId, args.seq - 1).catch(
+          () => {},
+        );
+        gate = "supplement";
+      } else if (gatePlan === "self" && args.turnId && args.seq) {
+        await recordGateCheck(ctx, {
+          bbsId: args.bbsId,
+          turnId: args.turnId,
+          seq: args.seq,
+          trigger: "self",
+          assertions: [],
+          outcome: "selfVerified",
+        }).catch(() => {});
+        gate = "self";
+      } else if (gatePlan === "judge" && args.turnId && args.seq) {
+        gate = await timing
+          .timed("gate_judged", () =>
+            runDecisionGate(ctx, {
+              bbsId: args.bbsId,
+              turnId: args.turnId as string,
+              seq: args.seq as number,
+              fastText: args.body,
+            }),
+          )
+          .catch(() => "error");
+      }
+      timing.mark("save_done", {
+        meta: { duplicate: false, gate },
+      });
       // 埋点落库在失效推送之后，不挡气泡先到界面；末条落地顺手
       // 做环形清理（一轮一次，不进首条关键路径）。
       await insertChatTiming(ctx, args.turnId ?? "", args.bbsId, "server", timing.events);
       if (!args.moreComing) await pruneChatTiming(ctx);
-      return { id: row?.id ?? 0, actionId, duplicate: false, actionOk, actionError };
+      return {
+        id: row?.id ?? 0,
+        actionId,
+        duplicate: false,
+        actionOk,
+        actionError,
+        discarded: false,
+        gate,
+      };
+    },
+  }),
+
+  finishGateCheck: defineAction({
+    description: "决策门核验任务的收尾动作：核完刚出口那段话里的历史断言后调用，bbsId/turnId 与被核气泡的 seq 照核验任务里给的填，outcome 记核验结果——confirmed 核对无误不补条（静默收尾，不发「没记反」补条），notFound 没核到也不补条，supplemented 已补条（补条本身走 saveDiscussionReply 带 gateSupplement）。核验是后台事、界面不显示等待；用户已发新一轮作废的记录不被收尾复活。普通回复不要调用这个动作。",
+    request: z.object({
+      bbsId: z.number().int().min(0),
+      turnId: z.string().trim().min(1).max(80),
+      seq: z.number().int().min(1).max(8),
+      outcome: z.enum(["confirmed", "notFound", "supplemented"]),
+    }),
+    response: z.object({ ok: z.boolean(), outcome: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [check] = await db
+        .select({ outcome: schema.gateChecks.outcome })
+        .from(schema.gateChecks)
+        .where(
+          and(
+            eq(schema.gateChecks.threadBbsId, args.bbsId),
+            eq(schema.gateChecks.turnId, args.turnId),
+            eq(schema.gateChecks.seq, args.seq),
+          ),
+        );
+      if (!check) return { ok: false, outcome: "missing" };
+      // 已作废不复活；补条落地时已记 supplemented，收尾再报
+      // supplemented 照常确认，不覆盖补条性质。
+      if (check.outcome === "expired") {
+        await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+          () => {},
+        );
+        return { ok: true, outcome: "expired" };
+      }
+      if (check.outcome === "pending") {
+        await updateGateOutcome(ctx, {
+          bbsId: args.bbsId,
+          turnId: args.turnId,
+          seq: args.seq,
+          outcome: args.outcome,
+        });
+      }
+      await clearGatePending(ctx, args.bbsId, args.turnId, args.seq).catch(
+        () => {},
+      );
+      return { ok: true, outcome: args.outcome };
     },
   }),
 

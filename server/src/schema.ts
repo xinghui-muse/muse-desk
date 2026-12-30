@@ -231,8 +231,60 @@ export const discussions = sqliteTable("discussions", {
   turnId: text("turn_id"),
   turnSeq: integer("turn_seq"),
   moreComing: integer("more_coming").notNull().default(0),
+  // 决策门（2026-12-30，他定 MuseDesk 同样加，陪聊空间已真机
+  // 验证）：快段末条气泡落下后，服务端用同一个 LLM 独立判断已
+  // 出口文本是否含历史断言，含则唤起现有慢系统调取+补条核验，
+  // 与自判调取取并集。gateSupplement=1 是决策门核验后补的气
+  // 泡（不再过门，防递归）；gatePending=1 标在被判的那条快段
+  // 气泡上，表示判定/核验在后台跑——界面据此静默轮询等可能的
+  // 补条，不显示思考、不锁输入，核对无误清掉、全程无感。
+  gateSupplement: integer("gate_supplement").notNull().default(0),
+  gatePending: integer("gate_pending").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// 决策门判定记录（2026-12-30）：每轮聊天末条气泡一笔，界面不
+// 显示，只供日后统计触发率、误触发与漏判。trigger=self 快系
+// 统已自判调取（不过门）/ gate 决策门判含断言唤起核验 /
+// none 判无断言 / error 判定失败静默降级。assertions 是判出
+// 的历史事实断言要点 JSON 数组（只列事实，推断调侃不列）。
+// outcome：pending 核验在途 / supplemented 已补条
+// （supplementKind 分改口 corrected、补细节 detail、没核到
+// notFound）/ confirmed 核对无误静默收尾 / notFound 没核到
+// 也不补条 / failed 核验没跑起来 / expired 用户已发新一轮、
+// 过期补条作废（要点留痕）/ none 未触发 / selfVerified 自判
+// 已核。删来源连讨论一起删时本表同串记录一并清。
+export const gateChecks = sqliteTable(
+  "gate_checks",
+  {
+    threadBbsId: integer("thread_bbs_id").notNull(),
+    turnId: text("turn_id").notNull(),
+    seq: integer("seq").notNull(),
+    trigger: text("trigger", { enum: ["self", "gate", "none", "error"] }).notNull(),
+    assertions: text("assertions").notNull().default("[]"),
+    strictness: text("strictness"),
+    judgedMs: integer("judged_ms"),
+    outcome: text("outcome", {
+      enum: [
+        "pending",
+        "none",
+        "supplemented",
+        "confirmed",
+        "notFound",
+        "failed",
+        "expired",
+        "selfVerified",
+      ],
+    }).notNull(),
+    supplementSeq: integer("supplement_seq"),
+    supplementKind: text("supplement_kind", {
+      enum: ["corrected", "detail", "notFound"],
+    }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    outcomeAt: integer("outcome_at", { mode: "timestamp_ms" }),
+  },
+  (t) => [primaryKey({ columns: [t.threadBbsId, t.turnId, t.seq] })],
+);
 
 // 聊天延迟埋点（2026-12-28，他定先埋点不实测、日常积累事后查）：
 // 一轮聊天（turnId）一行一个事件——服务端 postDiscussion 进入/

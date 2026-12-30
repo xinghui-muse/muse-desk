@@ -5650,6 +5650,7 @@ function discussionRowEqual(a: DiscussionRow, b: DiscussionRow): boolean {
       a.annotationSummary === b.annotationSummary &&
       a.turnId === b.turnId &&
       a.moreComing === b.moreComing &&
+      a.gatePending === b.gatePending &&
       a.createdAt === b.createdAt)
   );
 }
@@ -5891,16 +5892,25 @@ const FeedChat = memo(function FeedChat({
       // 回复已在数据里就停，不等 effect 清 waiting。双系统补条
       // 在途（moreComing）继续轮询到末条或超时，重载后本地
       // waiting 没了也认数据本身。
-      return (waiting &&
-        !waitingArrived(d?.discussion, waiting) &&
-        now - waiting.since < 15 * 60_000) ||
+      if (
+        (waiting &&
+          !waitingArrived(d?.discussion, waiting) &&
+          now - waiting.since < 15 * 60_000) ||
         (last?.author === "user" && now - last.createdAt < 15 * 60_000) ||
         (last?.author === "muse" &&
           last.kind === "chat" &&
           last.moreComing &&
           now - last.createdAt < 15 * 60_000) ||
         publishing
-        ? 1500
+      )
+        return 1500;
+      // 决策门判定/核验在后台跑：静默轮询等可能的补条自然追
+      // 加，不显示思考、不锁输入（快段落下本轮即完成）；核对
+      // 无误 gatePending 清掉就停，全程无感。一刻钟到期停。
+      return d?.discussion.some(
+        (m) => m.gatePending && now - m.createdAt < 15 * 60_000,
+      )
+        ? 2500
         : false;
     },
   });
@@ -7277,6 +7287,16 @@ const ThreadView = memo(function ThreadView({
   const jumpedToRef = useRef<string | null>(null);
   const bottomScrolledRef = useRef<string | null>(null);
   const autoFetchRef = useRef<string | null>(null);
+  // 目标楼现拉账（2026-12-30，他实况：通知指向 #14、帖子行还
+  // 记 13 楼，postsComplete 为真就报「可能被删了」，没向来源
+  // 现拉核实）：postsComplete 只是本地库上次同步时的状态，不
+  // 是来源现状。凡带明确目标楼进来（targetPost/pendingJump/
+  // 评注锚点楼）、目标楼不在已缓存楼层里，无论 postsComplete
+  // 真假都先现拉一次整串；现拉派发时记下当时的 syncedAt 作
+  // 基线，现拉落地（syncedAt 变大且 fetchPending 清掉）后目
+  // 标楼仍不在、且整串已齐，才报「可能被删了」。同一目标只
+  // 现拉一次（autoFetchRef 认 key），失败/超时底部给重试。
+  const targetFetchBaselineRef = useRef<Map<string, number>>(new Map());
   // 落点锚（仓库 be42866）：最新页/通知/我的点进要落的那一楼。
   // 整串楼还在加载时先落在那楼并记下它在视口里的偏移，补齐的楼
   // 插到它上面时按偏移对回去，眼前那楼不跑位；他手动滚动后锚点
@@ -7749,6 +7769,14 @@ const ThreadView = memo(function ThreadView({
           last.moreComing &&
           now - last.createdAt < 15 * 60_000);
       if (chatUrgent) return 1500;
+      // 决策门后台核验：静默轮询等补条，不显示思考、不锁输
+      // 入；核对无误清掉就停。一刻钟到期停。
+      if (
+        d.discussion.some(
+          (m) => m.gatePending && now - m.createdAt < 15 * 60_000,
+        )
+      )
+        return 2500;
       if (waitingForTarget || refreshing !== null) return 4000;
       // 有楼在后台翻译中就慢轮询摘标记：合并只更新那楼按钮的
       // 「正在翻译中」状态，内容照旧冻结；冻结期间不轮询。
@@ -8138,6 +8166,10 @@ const ThreadView = memo(function ThreadView({
         // 派发失败待落末尾一并作废：人已停在当前底部，楼后来
         // 巡帖补齐也不许隔很久突然把他拽到底，再点 ↓/底部钮重来。
         setPendingBottom(false);
+        // 目标楼现拉没派出去：照实报失败，底部槽位给「再拉一
+        // 次」重试，不误报被删（pendingJump/targetPost 留着，
+        // 重试落地照常落位或下结论）。
+        setInitialFetchFailed(true);
         setNotice(t("没派出去，再点一次。"));
       } else {
         // 拿整串也算查过楼，记进共用冷却，落地后不紧接着静默重查。
@@ -8153,6 +8185,7 @@ const ThreadView = memo(function ThreadView({
     onError: () => {
       setWaitingForTarget(false);
       setPendingBottom(false);
+      setInitialFetchFailed(true);
       setNotice(t("没派出去，再点一次。"));
     },
   });
@@ -8201,7 +8234,7 @@ const ThreadView = memo(function ThreadView({
   // 回，落地靠冻结合并排队 + 输入状态恢复兜底。
   const autoFetchFrozen = chatOpen || mainFrozen;
   const pendingInitialFetchRef = useRef(false);
-  const pendingAutoFetchRef = useRef(false);
+  const pendingAutoFetchRef = useRef<string | null>(null);
   const refreshFloors = (manual = false, initial = false) => {
     if (!data?.card) return;
     if (!manual && autoFetchFrozen) {
@@ -8252,11 +8285,14 @@ const ThreadView = memo(function ThreadView({
   // 落点补楼（目标楼/末尾楼还没回来自动拿整串）同认冻结门：
   // 聊天打开/输入中只记待派，解冻补派。跳楼/跳评注亲手触发
   // 的 fetchPosts 不走这里（那时聊天已收起）。
-  const autoFetchPosts = () => {
+  const autoFetchPosts = (key: string) => {
     if (autoFetchFrozen) {
-      pendingAutoFetchRef.current = true;
+      pendingAutoFetchRef.current = key;
       return;
     }
+    // 基线记在真派发这一刻（冻结期间 syncedAt 可能已被巡帖
+    // 抬过，拿旧基线会误判现拉已落地）。
+    targetFetchBaselineRef.current.set(key, dataRef.current?.syncedAt ?? 0);
     fetchPosts.mutate();
   };
   const dataRef = useRef(data);
@@ -8269,10 +8305,19 @@ const ThreadView = memo(function ThreadView({
     const wantAuto = pendingAutoFetchRef.current;
     if (!wantInitial && !wantAuto) return;
     pendingInitialFetchRef.current = false;
-    pendingAutoFetchRef.current = false;
-    if (dataRef.current?.postsComplete) return;
-    if (wantInitial) refreshFloorsRef.current(false, true);
-    else fetchPosts.mutate();
+    pendingAutoFetchRef.current = null;
+    // 目标楼现拉不认 postsComplete：本地记的已齐只是上次同
+    // 步状态，目标楼不在缓存就照样现拉核实；落末尾（bottom）
+    // 已齐则不用拉。进帖补整串已齐不派。
+    if (wantAuto && !(wantAuto.endsWith(":bottom") && dataRef.current?.postsComplete)) {
+      targetFetchBaselineRef.current.set(
+        wantAuto,
+        dataRef.current?.syncedAt ?? 0,
+      );
+      fetchPosts.mutate();
+    } else if (wantInitial && !dataRef.current?.postsComplete) {
+      refreshFloorsRef.current(false, true);
+    }
     // fetchPosts 是稳定的 mutation 对象，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoFetchFrozen]);
@@ -8412,7 +8457,17 @@ const ThreadView = memo(function ThreadView({
       }
       return;
     }
-    if (data.postsComplete) {
+    // 目标楼不在缓存：先现拉一次整串核实，无论 postsComplete
+    // 真假（本地已齐只是上次同步状态，通知指向的新楼可能还
+    // 没同步进来）。现拉落地（syncedAt 过基线、fetchPending
+    // 清掉）后仍不在且整串已齐，才报可能被删了。
+    const baseline = targetFetchBaselineRef.current.get(key);
+    if (
+      data.postsComplete &&
+      baseline !== undefined &&
+      data.syncedAt > baseline &&
+      !data.fetchPending
+    ) {
       jumpedToRef.current = key;
       setWaitingForTarget(false);
       if (landingRef.current) {
@@ -8425,7 +8480,10 @@ const ThreadView = memo(function ThreadView({
     if (autoFetchRef.current !== key) {
       autoFetchRef.current = key;
       setWaitingForTarget(true);
-      autoFetchPosts();
+      autoFetchPosts(key);
+    } else if (!waitingForTarget && baseline !== undefined && data.fetchPending) {
+      // 重进/重载回来现拉还在途：恢复等待轮询，不重复派。
+      setWaitingForTarget(true);
     }
     // autoFetchPosts/fetchPosts 只读 ref 与稳定 mutation，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -8483,7 +8541,7 @@ const ThreadView = memo(function ThreadView({
     if (autoFetchRef.current !== key) {
       autoFetchRef.current = key;
       setWaitingForTarget(true);
-      autoFetchPosts();
+      autoFetchPosts(key);
     }
     // autoFetchPosts 只读 ref 与稳定 mutation，不进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -8578,6 +8636,12 @@ const ThreadView = memo(function ThreadView({
     };
     durableSet(landingMovedKey(number), null);
     if (!data?.posts.some((p) => p.number === number)) {
+      // 目标楼不在缓存一律现拉核实（不认 postsComplete），基
+      // 线记派发时 syncedAt，落地仍不在才报被删。
+      targetFetchBaselineRef.current.set(
+        `${bbsId}:${number}`,
+        data?.syncedAt ?? 0,
+      );
       setPendingJump(number);
       setWaitingForTarget(true);
       setNotice(t("拉最新楼中…"));
@@ -8630,6 +8694,10 @@ const ThreadView = memo(function ThreadView({
       return;
     }
     if (!data?.posts.some((p) => p.number === anchorFloor)) {
+      targetFetchBaselineRef.current.set(
+        `${bbsId}:${anchorFloor}`,
+        data?.syncedAt ?? 0,
+      );
       setPendingAnnotation({ annotationId: row.id, floor: anchorFloor });
       setWaitingForTarget(true);
       setNotice(t("拉最新楼中…"));
@@ -8658,13 +8726,30 @@ const ThreadView = memo(function ThreadView({
       if (!landingRef.current?.userMoved && landOnPost(number)) {
         setHighlightedPost(number);
       }
-    } else if (data.postsComplete) {
-      setPendingJump(null);
-      setWaitingForTarget(false);
-      if (landingRef.current) {
-        landingRef.current = { ...landingRef.current, pending: false };
+    } else {
+      // 目标楼不在缓存：现拉落地（syncedAt 过基线、fetchPending
+      // 清掉）后仍不在且整串已齐，才报可能被删了；还没现拉过
+      // （基线缺失）先派一次，不拿 postsComplete 直接下结论。
+      const key = `${bbsId}:${pendingJump}`;
+      const baseline = targetFetchBaselineRef.current.get(key);
+      if (
+        data.postsComplete &&
+        baseline !== undefined &&
+        data.syncedAt > baseline &&
+        !data.fetchPending
+      ) {
+        setPendingJump(null);
+        setWaitingForTarget(false);
+        if (landingRef.current) {
+          landingRef.current = { ...landingRef.current, pending: false };
+        }
+        setNotice(tf("整串楼都拿回来了，里面没有 #{n} 楼，可能被删了。", { n: pendingJump }));
+      } else if (baseline === undefined) {
+        targetFetchBaselineRef.current.set(key, data.syncedAt);
+        setWaitingForTarget(true);
+        setNotice(t("拉最新楼中…"));
+        fetchPosts.mutate();
       }
-      setNotice(tf("整串楼都拿回来了，里面没有 #{n} 楼，可能被删了。", { n: pendingJump }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingJump, data, shownFloors, revealCached, effectiveShownFloors]);
@@ -8689,15 +8774,27 @@ const ThreadView = memo(function ThreadView({
       if (!revealCached) setRevealCached(true);
       return;
     }
-    if (data.postsComplete) {
-      // 整串齐了锚点楼却不在（楼被删）：评注挂最后一楼下，
-      // 元素在就落它，不在就停下说明。
+    // 锚点楼不在缓存：同目标楼口径，先现拉核实，落地仍不在
+    // 且整串已齐才报那楼不在了，不拿 postsComplete 直接下结论。
+    const key = `${bbsId}:${floor}`;
+    const baseline = targetFetchBaselineRef.current.get(key);
+    if (
+      data.postsComplete &&
+      baseline !== undefined &&
+      data.syncedAt > baseline &&
+      !data.fetchPending
+    ) {
       setPendingAnnotation(null);
       setWaitingForTarget(false);
       if (landingRef.current) {
         landingRef.current = { ...landingRef.current, pending: false };
       }
       setNotice(t("这条评注挂的那楼不在了。"));
+    } else if (baseline === undefined) {
+      targetFetchBaselineRef.current.set(key, data.syncedAt);
+      setWaitingForTarget(true);
+      setNotice(t("拉最新楼中…"));
+      fetchPosts.mutate();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingAnnotation, data, shownFloors, revealCached, effectiveShownFloors]);
@@ -8767,14 +8864,15 @@ const ThreadView = memo(function ThreadView({
     if (!waitingForTarget) return;
     const timer = setTimeout(() => {
       setWaitingForTarget(false);
-      setPendingJump(null);
+      // pendingJump 留着：底部「再拉一次」重试落地照常落位或
+      // 下结论；手动滚走过 landing userMoved 挡强拉。
       setPendingBottom(false);
       // 待落点作废，视口保位重新接管；楼后来真到了目标楼
       // effect 照常落位（jumpedToRef 还没记）。
       if (landingRef.current?.pending) {
         landingRef.current = { ...landingRef.current, pending: false };
       }
-      if (!data?.postsComplete) setInitialFetchFailed(true);
+      setInitialFetchFailed(true);
       setNotice(t("楼还没拉回来，再点一次试试。"));
     }, 180_000);
     return () => clearTimeout(timer);
@@ -9307,8 +9405,9 @@ const ThreadView = memo(function ThreadView({
   const bottomBusy = refreshing !== null && !refreshing.silent && !refreshingLanded;
   const bottomLoading =
     !!data &&
-    !data.postsComplete &&
-    (bottomBusy || waitingForTarget || initialFetchRef.current !== bbsId);
+    (waitingForTarget ||
+      (!data.postsComplete &&
+        (bottomBusy || initialFetchRef.current !== bbsId)));
   // 已到已知最新楼（楼齐）时底部按钮只是查有没有新楼，叫「看看
   // 有没有新楼」；真有已知楼没拉回来才叫「加载最新楼」（仓库
   // dbd2b04，他实况：33 楼全在眼前还写加载，像有楼没看）。
@@ -9524,7 +9623,20 @@ const ThreadView = memo(function ThreadView({
               <p className="text-sm text-[var(--dim)]">{t("楼还没拉回来。")}</p>
               <button
                 type="button"
-                onClick={() => refreshFloors(false, true)}
+                onClick={() => {
+                  // 目标楼重试：基线重置到此刻 syncedAt，这趟落地
+                  // 后才下结论；等待态恢复轮询。
+                  const retryFloor =
+                    targetPost ?? pendingJump ?? pendingAnnotation?.floor ?? null;
+                  if (retryFloor !== null) {
+                    targetFetchBaselineRef.current.set(
+                      `${bbsId}:${retryFloor}`,
+                      data?.syncedAt ?? 0,
+                    );
+                    setWaitingForTarget(true);
+                  }
+                  refreshFloors(false, true);
+                }}
                 className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-medium text-[var(--on-accent)]"
               >
                 {t("再拉一次")}

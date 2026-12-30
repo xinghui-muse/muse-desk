@@ -110,7 +110,7 @@ const ctx: Ctx = {
       // 后台跑，不堵动作响应；成败由 ingest 动作落地与否体现，
       // 与空间版派发语义一致。
       void spawnTask(prompt, opts, invoke, actionNames).catch((err) =>
-        console.error(`[agent] ${opts.expectsAction} 失败：`, err),
+        console.error(`[agent] ${opts.expectsAction ?? "后台任务"} 失败：`, err),
       );
       return Promise.resolve({ ok: true });
     },

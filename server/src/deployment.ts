@@ -37,6 +37,18 @@ export interface ServerDeployment {
   backgroundAssemblySpec: string;
   /** 数据源排序覆盖（id -> 名次，越小越靠前；缺省 MuseBBS 0、25ch 1、其余 2）。环境变量 SOURCE_RANK_OVERRIDES（JSON）。 */
   sourceRankOverrides: Record<string, number>;
+  /**
+   * 决策门触发标准（2026-12-30）：快段落下后独立判断是否含历
+   * 史断言、含则唤起慢系统核验。松紧按场景定——陪聊打扰代价
+   * 高用保守档，同桌讨论事实密度高、订正受欢迎用标准档，严格
+   * 核验档宁可多核。standard 是部署方定性补充标准，附在判定
+   * 口径之后。环境变量 GATE_STRICTNESS（conservative/standard/
+   * strict，缺省 standard）与 GATE_STANDARD。
+   */
+  gate?: {
+    strictness?: "conservative" | "standard" | "strict";
+    standard?: string;
+  };
 }
 
 function env(name: string, fallback: string): string {
@@ -90,4 +102,12 @@ export const deployment: ServerDeployment = {
 - ## 目标清单：用户正在推进的目标与待办，整理成清单文本`,
   ),
   sourceRankOverrides: envJson("SOURCE_RANK_OVERRIDES"),
+  gate: {
+    strictness: (["conservative", "standard", "strict"].includes(
+      env("GATE_STRICTNESS", "standard"),
+    )
+      ? env("GATE_STRICTNESS", "standard")
+      : "standard") as "conservative" | "standard" | "strict",
+    standard: env("GATE_STANDARD", "") || undefined,
+  },
 };
