@@ -27,7 +27,7 @@
 // 五页签（通知与「我的」分开，混在一起不好找）、三种落点、跳楼高亮、跳到底部钮、讨论浮坞（收起只剩漂浮头像钮）、
 // 滚动与重载恢复、细金线聚焦、
 // 收藏撤销、画像面板。等待回复时状态只进输入框占位并停用输入；
-// 可执行建议的代码块带一键复制，共识块后跟自己的「存为共识」钮，
+// 可执行建议的代码块带一键复制，共识块后跟自己的三钮（点头存共识/点评/不要了），
 // 聊天面板打开回到上次停留处、没记录默认最底，草稿同算历史；评注不进聊天，逐楼挂在各自楼下。聊天/评注里帖子引用标记
 // [[帖123|thread/123]]（带 #楼号/评注，链接文字短形式、帖名在正文里说）渲染成与 #N 楼同套链接，点开直达帖子/那楼/最新评注；界面命令另有直达评注、打开画像、切来源、
 // 信息流滚到某卡、译某楼。画像面板有
@@ -757,6 +757,7 @@ function loadFeedChatSnapshot(): ThreadData | null {
     ) as Partial<ThreadData>;
     if (!Array.isArray(parsed.discussion) || !Array.isArray(parsed.savedHints))
       return null;
+    if (!Array.isArray(parsed.dismissedHints)) parsed.dismissedHints = [];
     return parsed as ThreadData;
   } catch {
     return null;
@@ -1581,23 +1582,14 @@ function useCloseOnOutsideTap(
 // 聊天打开时主页面冻结（他 2026-12-28 定原则）：面板开着，
 // 背后的信息流/帖子不重渲、不跳动、不换内容，只有面板内气泡
 // 追加。数据侧统一走 App 的 mainFrozen 门控（见 App 内注释）；
-// 这里管画面侧两件：主页面滚动锁住（面板外滑动/键盘顶起都不
-// 拽主页面），面板高度开时量定锁死（气泡追加只在历史区内滚，
-// 面板不再一格格长高盖住主页面）。关聊天/转屏才重新量——
-// 例外是他亲手造成的高度变化（2026-12-29 他实况：输入发送后
-// 高度不自动适应，关掉重开才正常）：打字让输入框长高/发送清
-// 空缩回，面板跟着同量增减、历史区不被挤扁也不留空撑；他发
-// 出去那一轮（等待行出现、自己的气泡落地）按应有高度重测只
-// 长不缩（封顶历史区上限），和关掉重开量到的一致。后台追加
-// （她的回复、补条）仍不撑面板，冻结原则不动。
-// 量高认时机（2026-12-28 他截图：面板只露最后一条气泡和输入
-// 框，历史区被压扁）：打开那一帧真数据可能还没回来（快照缺失
-// /未落盘、点卡片聊聊进帖数据在拉），历史区是空的，量到的矮
-// 高度锁死后数据回来也不长。真数据回来前不量，面板走自然高
-// 度；数据到位那一帧气泡整段进来、面板长到应有高度，再量定。
-// 视口后到同理：重载恢复/键盘压矮时量偏矮，iframe 撑满/键盘
-// 收起触发 resize，按应有高度只长不缩补回（封顶历史区上限）；
-// 气泡追加不触发 resize，面板不随追加长高，冻结原则不动。
+// 这里管画面侧一件：主页面滚动锁住（面板外滑动/键盘顶起都不
+// 拽主页面）。
+// 面板高度不锁（2026-12-29 他实况：锁高只长不缩的棘轮在多次
+// 聊天后把面板撑得比内容高一大截，下半截空白、内容顶被裁；
+// 第一次聊天时数据后到又锁得太矮，气泡不自动变大）：面板走
+// 自然高度，历史区内容增减、输入框长高缩回，面板随之变大变
+// 小；历史区上限封顶，超了在历史区内滚。面板是 fixed 贴底
+// 向上长，不推背后的主页面，冻结原则不动。
 function useFreezeMainScroll(open: boolean) {
   useEffect(() => {
     if (!open) return;
@@ -1611,139 +1603,6 @@ function useFreezeMainScroll(open: boolean) {
       scroller.style.overflow = prev;
     };
   }, [open]);
-}
-
-// 面板应有高度：非历史部分 + 历史区内容高（封顶上限）。面板
-// 锁得比内容高时（输入框刚缩回、历史区又已到上限，中间留一
-// 截空余），空余不算应有高度——不扣掉它，发送重测会把打字
-// 长高那一截误认成应有高度留下来，关掉重开才缩回去。
-function wantedPanelHeight(
-  panel: HTMLElement,
-  history: HTMLElement,
-): number | null {
-  const cap = parseFloat(getComputedStyle(history).maxHeight);
-  if (!Number.isFinite(cap)) return null;
-  const childrenHeight = Array.from(panel.children).reduce(
-    (sum, child) => sum + (child as HTMLElement).offsetHeight,
-    0,
-  );
-  const freeSpace = Math.max(0, panel.clientHeight - childrenHeight);
-  return (
-    panel.offsetHeight -
-    freeSpace -
-    history.clientHeight +
-    Math.min(history.scrollHeight, cap)
-  );
-}
-
-function useLockedPanelHeight(
-  open: boolean,
-  panelRef: RefObject<HTMLElement | null>,
-  historyRef: RefObject<HTMLElement | null>,
-  ready: boolean,
-  // 他亲手发送的计数（自己的气泡数与等待态合成，见调用处）：
-  // 只增不减的那一跳就是他刚发出一轮，面板重测长高。
-  ownActivityKey: number,
-) {
-  const [height, setHeight] = useState<number | null>(null);
-  const heightRef = useRef<number | null>(null);
-  heightRef.current = height;
-  const composerHeightRef = useRef<number | null>(null);
-  const prevOwnActivityRef = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    if (!open) {
-      composerHeightRef.current = null;
-      prevOwnActivityRef.current = null;
-      if (height !== null) setHeight(null);
-      return;
-    }
-    if (height === null && ready && panelRef.current)
-      setHeight(panelRef.current.offsetHeight);
-  }, [open, height, ready, panelRef]);
-  // 他发出一轮就重测：等待行出现、自己的气泡落地各触发一次，
-  // 按历史区应有高度只长不缩（同 resize 补高口径）。还没锁高
-  // 时不测——自然高度本就含着新气泡，锁定时一并量进去。她的
-  // 回复落地让计数回落，不触发，面板不随后台追加长高。
-  useLayoutEffect(() => {
-    const prev = prevOwnActivityRef.current;
-    prevOwnActivityRef.current = ownActivityKey;
-    if (!open || prev === null || ownActivityKey <= prev) return;
-    const panel = panelRef.current;
-    const history = historyRef.current;
-    if (!panel || !history || heightRef.current === null) return;
-    const wanted = wantedPanelHeight(panel, history);
-    if (wanted === null) return;
-    // 发送同一帧输入框清空缩回，ResizeObserver 的同量缩减还
-    // 没落到面板上：目标高度先把这笔待落的增减反着算进去，
-    // 两笔都落完正好是应有高度，不先长过头再缩回来、也不缩
-    // 过头把等待行挤出历史区等气泡落地才补。
-    const composer = panel.querySelector<HTMLElement>("[data-chat-composer]");
-    const pendingDelta =
-      composer && composerHeightRef.current !== null
-        ? composer.offsetHeight - composerHeightRef.current
-        : 0;
-    const target = wanted - pendingDelta;
-    setHeight((prevHeight) =>
-      prevHeight !== null && target > prevHeight + 1
-        ? Math.round(target)
-        : prevHeight,
-    );
-  }, [open, ownActivityKey, panelRef, historyRef]);
-  // 输入区高度变化（打字长高、发送清空缩回、失败把话放回）：
-  // 面板跟着同量增减，历史区大小不变。没锁高时只记基线，自
-  // 然高度自己会适应；锁高后不跟，输入长高就把历史区挤扁、
-  // 清空后又留一截空撑，只能关掉重开才正常（他 2026-12-29
-  // 实况）。面板高度变化不动输入区，不会自激循环。
-  useEffect(() => {
-    if (!open) return;
-    const composer = panelRef.current?.querySelector<HTMLElement>(
-      "[data-chat-composer]",
-    );
-    if (!composer) return;
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      // 基线认 border-box，与重测时读的 offsetHeight 同口径。
-      const next =
-        entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-      const prev = composerHeightRef.current;
-      composerHeightRef.current = next;
-      if (prev === null || heightRef.current === null) return;
-      const delta = next - prev;
-      if (Math.abs(delta) < 0.5) return;
-      setHeight((prevHeight) =>
-        prevHeight === null
-          ? prevHeight
-          : Math.max(0, Math.round(prevHeight + delta)),
-      );
-    });
-    observer.observe(composer);
-    return () => {
-      observer.disconnect();
-      composerHeightRef.current = null;
-    };
-  }, [open, panelRef]);
-  useEffect(() => {
-    if (!open) return;
-    const onRotate = () => setHeight(null);
-    const onResize = () => {
-      const panel = panelRef.current;
-      const history = historyRef.current;
-      if (!panel || !history) return;
-      const wanted = wantedPanelHeight(panel, history);
-      if (wanted === null) return;
-      setHeight((prev) =>
-        prev !== null && wanted > prev + 1 ? Math.round(wanted) : prev,
-      );
-    };
-    window.addEventListener("orientationchange", onRotate);
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("orientationchange", onRotate);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [open, panelRef, historyRef]);
-  return height;
 }
 
 // 讨论串里新落的 action 行，轮询到就执行一次。
@@ -5121,16 +4980,28 @@ const UserBubble = memo(function UserBubble({ msg }: { msg: DiscussionMsg }) {
 const MuseBubble = memo(function MuseBubble({
   msg,
   savedHints,
+  dismissedHints,
   savingHint,
+  dismissingHint,
   onSaveConsensus,
+  onDismissConsensus,
+  reviseConsensusHint,
+  onReviseConsensus,
+  thinking,
   maxFloor,
   onJumpFloor,
   onOpenThreadRef,
 }: {
   msg: DiscussionMsg;
   savedHints: Set<string>;
+  dismissedHints: Set<string>;
   savingHint: string | null;
+  dismissingHint: string | null;
   onSaveConsensus: (hint: string) => void;
+  onDismissConsensus: (hint: string) => void;
+  reviseConsensusHint: string | null;
+  onReviseConsensus: (hint: string) => void;
+  thinking: boolean;
   /** 帖子聊天里才给：回复提到 #N 楼可点跳楼；随处聊不给。 */
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
@@ -5145,8 +5016,14 @@ const MuseBubble = memo(function MuseBubble({
       <DiscussionBody
         body={msg.body}
         savedHints={savedHints}
+        dismissedHints={dismissedHints}
         savingHint={savingHint}
+        dismissingHint={dismissingHint}
         onSaveConsensus={onSaveConsensus}
+        onDismissConsensus={onDismissConsensus}
+        reviseConsensusHint={reviseConsensusHint}
+        onReviseConsensus={onReviseConsensus}
+        thinking={thinking}
         maxFloor={maxFloor}
         onJumpFloor={onJumpFloor}
         onOpenThreadRef={onOpenThreadRef}
@@ -5160,13 +5037,20 @@ const MuseBubble = memo(function MuseBubble({
     prev.onOpenThreadRef !== next.onOpenThreadRef
   )
     return false;
-  // 已存共识清单/存着状态只影响带共识块的气泡：点存一条时清单换新
-  // 引用，以前整串气泡跟着重渲；没共识字样的气泡与它无关，原地不动。
+  // 共识状态（已点头/已不用清单、存着/标着、点评模式、等待停钮）
+  // 只影响带共识块的气泡：确认一条时清单换新引用，以前整串气泡
+  // 跟着重渲；没共识字样的气泡与它无关，原地不动。
   if (
     next.msg.body.includes("共识") &&
     (prev.savedHints !== next.savedHints ||
+      prev.dismissedHints !== next.dismissedHints ||
       prev.savingHint !== next.savingHint ||
-      prev.onSaveConsensus !== next.onSaveConsensus)
+      prev.dismissingHint !== next.dismissingHint ||
+      prev.onSaveConsensus !== next.onSaveConsensus ||
+      prev.onDismissConsensus !== next.onDismissConsensus ||
+      prev.reviseConsensusHint !== next.reviseConsensusHint ||
+      prev.onReviseConsensus !== next.onReviseConsensus ||
+      prev.thinking !== next.thinking)
   )
     return false;
   return !maxFloorChangeAffects(next.msg.body, false, prev.maxFloor, next.maxFloor);
@@ -5239,8 +5123,13 @@ const DiscussionList = memo(function DiscussionList({
   messages,
   emptyText,
   savedHints,
+  dismissedHints,
   savingHint,
+  dismissingHint,
   onSaveConsensus,
+  onDismissConsensus,
+  reviseConsensusHint,
+  onReviseConsensus,
   maxFloor,
   onJumpFloor,
   onOpenThreadRef,
@@ -5257,8 +5146,13 @@ const DiscussionList = memo(function DiscussionList({
   /** 挂载日志认哪串（随处聊 0、帖内帖号），见 useMountLog。 */
   logBbsId: number;
   savedHints: Set<string>;
+  dismissedHints: Set<string>;
   savingHint: string | null;
+  dismissingHint: string | null;
   onSaveConsensus: (hint: string) => void;
+  onDismissConsensus: (hint: string) => void;
+  reviseConsensusHint: string | null;
+  onReviseConsensus: (hint: string) => void;
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
   onOpenThreadRef?: (ref: ThreadRef) => void;
@@ -5295,8 +5189,14 @@ const DiscussionList = memo(function DiscussionList({
             key={msg.id}
             msg={msg}
             savedHints={savedHints}
+            dismissedHints={dismissedHints}
             savingHint={savingHint}
+            dismissingHint={dismissingHint}
             onSaveConsensus={onSaveConsensus}
+            onDismissConsensus={onDismissConsensus}
+            reviseConsensusHint={reviseConsensusHint}
+            onReviseConsensus={onReviseConsensus}
+            thinking={thinking}
             maxFloor={maxFloor}
             onJumpFloor={onJumpFloor}
             onOpenThreadRef={onOpenThreadRef}
@@ -5924,11 +5824,14 @@ const FeedChat = memo(function FeedChat({
     return () => clearTimeout(timer);
   }, [notice]);
   const [waiting, setWaiting] = useState<{
-    kind: "reply" | "draft" | "revise";
+    kind: "reply" | "draft" | "revise" | "consensusRevise";
     baselineId: number;
     since: number;
   } | null>(null);
   const [reviseDraftId, setReviseDraftId] = useState<number | null>(null);
+  // 共识点评模式：点提议块「点评」进入，输入框给意见她重写提议，
+  // 与改稿模式互斥（同帖内）。
+  const [reviseConsensusHint, setReviseConsensusHint] = useState<string | null>(null);
   const [releasedForId, setReleasedForId] = useState<number | null>(null);
   // 已读条数只进 ref 不进 state：展开时每条新气泡落地都要更新
   // 它，进 state 就是气泡落地后再整树重渲一遍（分段回复每条
@@ -5937,8 +5840,9 @@ const FeedChat = memo(function FeedChat({
   // 发送点击时刻（延迟埋点）：postDiscussion 返回后连同返回
   // 时刻一起回报，turnId 那时才知道。
   const sendClickRef = useRef<{ atMs: number; chars: number } | null>(null);
-  // 刚点存的共识块先本地记下，按钮立刻变已存，不等刷新回来。
+  // 刚确认的共识块先本地记下，块立刻变已点头/已不用，不等刷新回来。
   const [savedHintsLocal, setSavedHintsLocal] = useState<Set<string>>(new Set());
+  const [dismissedHintsLocal, setDismissedHintsLocal] = useState<Set<string>>(new Set());
   const historyRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   // 历史区只画最近一段（随处聊攒了几十条、里面还有千字拟稿
@@ -6020,12 +5924,17 @@ const FeedChat = memo(function FeedChat({
       data.consensusProposal,
     );
     const savedHints = stabilizeStringList(prev.savedHints, data.savedHints);
+    const dismissedHints = stabilizeStringList(
+      prev.dismissedHints ?? [],
+      data.dismissedHints ?? [],
+    );
     data =
       discussion === prev.discussion &&
       consensusProposal === prev.consensusProposal &&
-      savedHints === prev.savedHints
+      savedHints === prev.savedHints &&
+      dismissedHints === prev.dismissedHints
         ? prev
-        : { ...data, discussion, consensusProposal, savedHints };
+        : { ...data, discussion, consensusProposal, savedHints, dismissedHints };
   }
   useEffect(() => {
     if (data) displayedChatRef.current = data;
@@ -6043,15 +5952,19 @@ const FeedChat = memo(function FeedChat({
       setOpen(false);
     }
     if (action.type === "withdraw_consensus") {
-      // 服务端已撤（仓库 2845dab）：本地刚存标记跟着清掉（没带
-      // hint 不知道撤的哪条，全清、靠服务端清单回来为准），
-      // 共识块按钮恢复可存。
+      // 服务端已撤（仓库 2845dab）：本地刚点头标记清掉、刚不用
+      // 标记补上（没带 hint 不知道撤的哪条，靠服务端清单回来
+      // 为准），共识块随之标已不用。
       setSavedHintsLocal((prev) => {
         if (!action.hint) return new Set();
         const next = new Set(prev);
         next.delete(action.hint);
         return next;
       });
+      if (action.hint) {
+        const hint = action.hint;
+        setDismissedHintsLocal((prev) => new Set(prev).add(hint));
+      }
       queryClient.invalidateQueries({ queryKey: ["thread", 0] });
       if (action.threadId !== undefined && action.threadId !== 0) {
         queryClient.invalidateQueries({ queryKey: ["thread", action.threadId] });
@@ -6103,27 +6016,16 @@ const FeedChat = memo(function FeedChat({
   const waitingActive =
     waiting !== null && !replyArrived && Date.now() - waiting.since < 15 * 60_000;
   const thinking = waitingActive || awaitingReply;
-  // 面板高度等真数据回来再量定（见 useLockedPanelHeight 注释）：
-  // 快照首帧面板自然高度已对，真数据回来量定锁死；快照缺失时
-  // 空面板不锁，数据到位长到应有高度再锁，不压扁历史区。他发
-  // 出一轮（等待态起、自己的气泡落地）计数上跳，面板重测长
-  // 高；她的回复落地计数回落，不撑面板。
-  const panelHeight = useLockedPanelHeight(
-    open,
-    panelRef,
-    historyRef,
-    chat.data !== undefined,
-    messages.filter((m) => m.author === "user" && m.kind === "chat").length *
-      2 +
-      (thinking ? 1 : 0),
-  );
   const checking =
     awaitingSupplement ||
     (waitingActive && supplementPending(data?.discussion, waiting.baselineId));
   const waitingPlaceholder =
     waitingActive && waiting?.kind === "draft"
       ? t("{muse}拟帖中…")
-      : (waitingActive && waiting?.kind === "revise") ||
+      : (waitingActive && waiting?.kind === "consensusRevise") ||
+          (awaitingReply && lastMsg?.body.startsWith("共识点评："))
+        ? t("{muse}重写共识中…")
+        : (waitingActive && waiting?.kind === "revise") ||
           (awaitingReply && lastMsg?.body.startsWith("改稿意见："))
         ? t("{muse}改稿中…")
         : checking
@@ -6136,6 +6038,15 @@ const FeedChat = memo(function FeedChat({
       (m) => m.id === reviseDraftId && (m.status === "pending" || m.status === "failed"),
     )
       ? reviseDraftId
+      : null;
+  // 点评模式指的那条已经确认掉了（点头/不用），模式自动退出。
+  const effectiveReviseConsensusHint =
+    reviseConsensusHint !== null &&
+    !(data?.savedHints ?? []).includes(reviseConsensusHint) &&
+    !savedHintsLocal.has(reviseConsensusHint) &&
+    !(data?.dismissedHints ?? []).includes(reviseConsensusHint) &&
+    !dismissedHintsLocal.has(reviseConsensusHint)
+      ? reviseConsensusHint
       : null;
 
   // 点面板外收起成悬浮头像钮，未发草稿保留；这一指的 click
@@ -6268,11 +6179,21 @@ const FeedChat = memo(function FeedChat({
       setNotice(t("没发出去，意见放回输入框了，再试一次。"));
     },
   });
-  // 存为共识跟着每块走（仓库 0b40b56）：服务端已存清单 + 本地刚存的。
-  // 引用稳定，气泡 memo 才拦得住轮询重渲，只追加新气泡。
+  // 共识确认跟着每块走（仓库 0b40b56，三按钮）：服务端已点头/
+  // 已不用清单 + 本地刚确认的。引用稳定，气泡 memo 才拦得住
+  // 轮询重渲，只追加新气泡。
   const savedHints = useMemo(
     () => new Set([...(data?.savedHints ?? []), ...savedHintsLocal]),
     [data?.savedHints, savedHintsLocal],
+  );
+  const dismissedHints = useMemo(
+    () =>
+      new Set(
+        [...(data?.dismissedHints ?? []), ...dismissedHintsLocal].filter(
+          (hint) => !savedHints.has(hint),
+        ),
+      ),
+    [data?.dismissedHints, dismissedHintsLocal, savedHints],
   );
   const markConsensus = useMutation({
     ...STAY_PUT_MUTATION,
@@ -6289,25 +6210,86 @@ const FeedChat = memo(function FeedChat({
     (hint: string) => markConsensus.mutate(hint),
     [markConsensus.mutate],
   );
+  const dismissConsensus = useMutation({
+    ...STAY_PUT_MUTATION,
+    mutationFn: (hint: string) =>
+      api.dismissConsensusProposal({ bbsId: 0, hint: hint.slice(0, 1000) }),
+    onSuccess: (result, hint) => {
+      if (result.ok) {
+        setDismissedHintsLocal((prev) => new Set(prev).add(hint));
+        setNotice("");
+      } else {
+        setNotice(result.reason ? tServer(result.reason) : t("没标上，再试一次。"));
+      }
+      invalidate(true);
+    },
+    onError: () => setNotice(t("没标上，再试一次。")),
+  });
+  const dismissConsensusProposal = useCallback(
+    (hint: string) => dismissConsensus.mutate(hint),
+    [dismissConsensus.mutate],
+  );
+  // 点评意见发出去：意见进讨论串，旧版标已不用，她重写一版提议。
+  // 没叫到她就放开输入，意见在串里，他再发一句她照样重写。
+  const reviseConsensus = useMutation({
+    ...STAY_PUT_MUTATION,
+    mutationFn: (args: { hint: string; feedback: string }) =>
+      api.reviseConsensusProposal({ bbsId: 0, ...args }),
+    onSuccess: (result, args) => {
+      if (result.id) {
+        setDismissedHintsLocal((prev) => new Set(prev).add(args.hint));
+      }
+      if (!result.dispatched) {
+        setWaiting(null);
+        if (result.id) setReleasedForId(result.id);
+        setNotice(
+          result.reason
+            ? tf("{reason}，意见没发出去。", { reason: tServer(result.reason) })
+            : t("意见记下了，但没叫到{muse}，旧版已经不用了，再发一句让{pronoun}重写。"),
+        );
+      } else {
+        setNotice("");
+      }
+      invalidate(true);
+    },
+    onError: (_error, args) => {
+      setWaiting(null);
+      composerRef.current?.setText(args.feedback);
+      setReviseConsensusHint(args.hint);
+      setNotice(t("没发出去，意见放回输入框了，再试一次。"));
+    },
+  });
 
   const lastDiscussionId = (data?.discussion ?? []).reduce(
     (max, m) => Math.max(max, m.id),
     0,
   );
   const sendMessage = (body: string) => {
-    if (!body || thinking || send.isPending || reviseDraft.isPending) return;
-    // 改稿模式下发的是修改意见，不是聊聊：正文由Muse重写。
+    if (
+      !body ||
+      thinking ||
+      send.isPending ||
+      reviseDraft.isPending ||
+      reviseConsensus.isPending
+    )
+      return;
+    // 改稿/点评模式下发的是意见，不是聊聊：正文/提议由Muse重写。
     const revising = effectiveReviseDraftId;
-    if (!revising) sendClickRef.current = { atMs: Date.now(), chars: body.length };
+    const revisingConsensus = effectiveReviseConsensusHint;
+    if (!revising && !revisingConsensus)
+      sendClickRef.current = { atMs: Date.now(), chars: body.length };
     setWaiting({
-      kind: revising ? "revise" : "reply",
+      kind: revising ? "revise" : revisingConsensus ? "consensusRevise" : "reply",
       baselineId: lastDiscussionId,
       since: Date.now(),
     });
     setReviseDraftId(null);
+    setReviseConsensusHint(null);
     composerRef.current?.clear();
     composerRef.current?.blur();
     if (revising) reviseDraft.mutate({ id: revising, feedback: body });
+    else if (revisingConsensus)
+      reviseConsensus.mutate({ hint: revisingConsensus, feedback: body });
     else send.mutate(body);
   };
   // 发送回调恒定引用转一手：ChatComposer memo 不因父级重渲跟着动，
@@ -6318,12 +6300,16 @@ const FeedChat = memo(function FeedChat({
     (body: string) => sendMessageRef.current(body),
     [],
   );
-  const onComposerEscape = useCallback(() => setReviseDraftId(null), []);
+  const onComposerEscape = useCallback(() => {
+    setReviseDraftId(null);
+    setReviseConsensusHint(null);
+  }, []);
   const requestDraftNow = () => {
     if (thinking || requestDraft.isPending) return;
     const instruction = (composerRef.current?.getText() ?? "").trim();
     setWaiting({ kind: "draft", baselineId: lastDiscussionId, since: Date.now() });
     setReviseDraftId(null);
+    setReviseConsensusHint(null);
     composerRef.current?.clear();
     composerRef.current?.blur();
     requestDraft.mutate(instruction);
@@ -6339,6 +6325,17 @@ const FeedChat = memo(function FeedChat({
     if (thinkingRef.current) return;
     const next = effectiveReviseRef.current === id ? null : id;
     setReviseDraftId(next);
+    if (next) setReviseConsensusHint(null);
+    if (next) requestAnimationFrame(() => composerRef.current?.focus());
+  }, []);
+  // 共识点评同口径：进点评模式输入框说意见，再点同一条退出。
+  const effectiveReviseConsensusRef = useRef(effectiveReviseConsensusHint);
+  effectiveReviseConsensusRef.current = effectiveReviseConsensusHint;
+  const toggleReviseConsensus = useCallback((hint: string) => {
+    if (thinkingRef.current) return;
+    const next = effectiveReviseConsensusRef.current === hint ? null : hint;
+    setReviseConsensusHint(next);
+    if (next) setReviseDraftId(null);
     if (next) requestAnimationFrame(() => composerRef.current?.focus());
   }, []);
   const openPostedThread = useCallback(
@@ -6438,7 +6435,6 @@ const FeedChat = memo(function FeedChat({
           ref={panelRef}
           id="feed-chat-panel"
           aria-label={t("和{muse}随处聊")}
-          style={panelHeight ? { height: panelHeight } : undefined}
           onAnimationEnd={() => setDockAnimate(false)}
           className={`mb-3 flex origin-bottom-right flex-col overflow-hidden rounded-[22px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_10px_36px_rgba(16,22,35,0.28)] [transform:translateZ(0)] ${dockAnimate ? "animate-[dock-in_240ms_ease-out]" : ""}`}
         >
@@ -6482,7 +6478,7 @@ const FeedChat = memo(function FeedChat({
               合成层 + 历史区 contain 收窄重绘（白闪排查第四步的
               重绘范围）：气泡追加/平滑滚只重画面板自己那一层，
               不连带背后的信息流整面重算瓷砖。帖内面板同口径。 */}
-          <div ref={historyRef} className="max-h-[min(46svh,400px)] min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3 [overflow-anchor:none] [scrollbar-gutter:stable] [contain:layout_paint_style]">
+          <div ref={historyRef} className="max-h-[min(58svh,520px)] min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3 [overflow-anchor:none] [scrollbar-gutter:stable] [contain:layout_paint_style]">
             {messages.length > effectiveHistoryWindow && (
               <button
                 type="button"
@@ -6497,8 +6493,15 @@ const FeedChat = memo(function FeedChat({
               messages={messages.slice(-effectiveHistoryWindow)}
               emptyText={t("在看哪帖？低头说一句，我陪你看。想开新帖就点「拟一版发帖」。")}
               savedHints={savedHints}
+              dismissedHints={dismissedHints}
               savingHint={markConsensus.isPending ? (markConsensus.variables ?? null) : null}
+              dismissingHint={
+                dismissConsensus.isPending ? (dismissConsensus.variables ?? null) : null
+              }
               onSaveConsensus={saveConsensus}
+              onDismissConsensus={dismissConsensusProposal}
+              reviseConsensusHint={effectiveReviseConsensusHint}
+              onReviseConsensus={toggleReviseConsensus}
               reviseDraftId={effectiveReviseDraftId}
               onRevise={toggleRevise}
               onDraftChanged={invalidate}
@@ -6529,11 +6532,24 @@ const FeedChat = memo(function FeedChat({
                   ? waitingPlaceholder
                   : effectiveReviseDraftId
                     ? t("说说这版哪里不对，{pronoun}来改…（再点「点评」取消）")
-                    : t("跟{muse}聊聊…")
+                    : effectiveReviseConsensusHint
+                      ? t("说说这条共识哪里不对，{pronoun}来改…（再点「点评」取消）")
+                      : t("跟{muse}聊聊…")
               }
               disabled={thinking}
-              sendDisabled={thinking || send.isPending || reviseDraft.isPending}
-              sendLabel={effectiveReviseDraftId ? t("发送改稿意见") : t("发送")}
+              sendDisabled={
+                thinking ||
+                send.isPending ||
+                reviseDraft.isPending ||
+                reviseConsensus.isPending
+              }
+              sendLabel={
+                effectiveReviseDraftId
+                  ? t("发送改稿意见")
+                  : effectiveReviseConsensusHint
+                    ? t("发送点评意见")
+                    : t("发送")
+              }
               visible={open}
               herLastText={
                 [...messages].reverse().find((m) => m.author === "muse" && m.kind === "chat")
@@ -7108,6 +7124,10 @@ function mergeThreadSnapshot(
     incoming.consensusProposal,
   );
   const savedHints = stabilizeStringList(prev.savedHints, incoming.savedHints);
+  const dismissedHints = stabilizeStringList(
+    prev.dismissedHints ?? [],
+    incoming.dismissedHints ?? [],
+  );
   if (
     posts === prev.posts &&
     card === prev.card &&
@@ -7116,6 +7136,7 @@ function mergeThreadSnapshot(
     incoming.annotationNeeded === prev.annotationNeeded &&
     consensusProposal === prev.consensusProposal &&
     savedHints === prev.savedHints &&
+    dismissedHints === prev.dismissedHints &&
     incoming.syncedAt === prev.syncedAt
   ) {
     return prev;
@@ -7131,6 +7152,7 @@ function mergeThreadSnapshot(
     annotationNeeded: incoming.annotationNeeded,
     consensusProposal,
     savedHints,
+    dismissedHints,
     syncedAt: incoming.syncedAt,
   };
 }
@@ -7207,7 +7229,7 @@ const ThreadView = memo(function ThreadView({
   // （id 更大）落地，等待就结束。重载后本地态没了，靠讨论串最后一
   // 轮是不是他发言来恢复（见下方 thinking）。
   const [waiting, setWaiting] = useState<{
-    kind: "reply" | "draft" | "revise";
+    kind: "reply" | "draft" | "revise" | "consensusRevise";
     baselineId: number;
     since: number;
   } | null>(null);
@@ -7217,6 +7239,11 @@ const ThreadView = memo(function ThreadView({
     const saved = Number(storageGet(`muse-cha-shui-jian:revise:${bbsId}`) ?? 0);
     return saved > 0 ? saved : null;
   });
+  // 共识点评模式：点提议块「点评」进入，输入框给意见她重写提议，
+  // 与改稿模式互斥；同样随走随存，重载回来还在。
+  const [reviseConsensusHint, setReviseConsensusHint] = useState<string | null>(
+    () => storageGet(`muse-cha-shui-jian:revise-consensus:${bbsId}`) || null,
+  );
   // 派发失败的那条发言不锁输入：话存下了但没叫到她，他得能再发一句。
   const [releasedForId, setReleasedForId] = useState<number | null>(null);
   // 聊天浮坞在帖子页右下角：收起时只剩一枚漂浮的头像圆钮，
@@ -7560,6 +7587,12 @@ const ThreadView = memo(function ThreadView({
       reviseDraftId ? String(reviseDraftId) : null,
     );
   }, [bbsId, reviseDraftId]);
+  useEffect(() => {
+    storageSet(
+      `muse-cha-shui-jian:revise-consensus:${bbsId}`,
+      reviseConsensusHint,
+    );
+  }, [bbsId, reviseConsensusHint]);
 
   // 从推荐流深处点进来也从帖子头看起，不带着外面的滚动量。
   // 重载恢复时先归零防闪跳，等楼层回来再滚回读到的位置（见下方）。
@@ -7944,14 +7977,18 @@ const ThreadView = memo(function ThreadView({
       translateFloorRef.current(action.floor);
     } else {
       if (action.type === "withdraw_consensus") {
-        // 服务端已撤（仓库 2845dab）：清本地刚存标记、刷新本帖
-        // 共识状态，共识块按钮恢复可存。
+        // 服务端已撤（仓库 2845dab）：清本地刚点头标记、补刚不用
+        // 标记、刷新本帖共识状态，共识块随之标已不用。
         setSavedHintsLocal((prev) => {
           if (!action.hint) return new Set();
           const next = new Set(prev);
           next.delete(action.hint);
           return next;
         });
+        if (action.hint) {
+          const hint = action.hint;
+          setDismissedHintsLocal((prev) => new Set(prev).add(hint));
+        }
         queryClient.invalidateQueries({ queryKey: ["thread", bbsId] });
         queryClient.invalidateQueries({ queryKey: ["consensus"] });
       }
@@ -8038,7 +8075,10 @@ const ThreadView = memo(function ThreadView({
   const waitingPlaceholder =
     waitingActive && waiting?.kind === "draft"
       ? t("{muse}拟稿中…")
-      : (waitingActive && waiting?.kind === "revise") ||
+      : (waitingActive && waiting?.kind === "consensusRevise") ||
+          (awaitingReply && lastMsg?.body.startsWith("共识点评："))
+        ? t("{muse}重写共识中…")
+        : (waitingActive && waiting?.kind === "revise") ||
           (awaitingReply && lastMsg?.body.startsWith("改稿意见："))
         ? t("{muse}改稿中…")
         : checking
@@ -8083,20 +8123,6 @@ const ThreadView = memo(function ThreadView({
         (m) => m.kind === "chat" || m.kind === "draft",
       ),
     [data?.discussion],
-  );
-  // 面板高度等真数据回来再量定（同随处聊，见 useLockedPanelHeight
-  // 注释）：点卡片聊聊进帖时讨论还在拉，空面板先不锁。他发出一
-  // 轮（等待态起、自己的气泡落地）计数上跳，面板重测长高；她
-  // 的回复落地计数回落，不撑面板。
-  const dockHeight = useLockedPanelHeight(
-    chatOpen,
-    dockRef,
-    historyRef,
-    thread.data !== undefined,
-    chatMessages.filter((m) => m.author === "user" && m.kind === "chat")
-      .length *
-      2 +
-      (thinking ? 1 : 0),
   );
   useChatScroll(historyRef, chatOpen, Boolean(data), chatMessages, String(bbsId));
   useChatTimingRender(bbsId, chatOpen, chatMessages);
@@ -9070,16 +9096,34 @@ const ThreadView = memo(function ThreadView({
     },
   });
 
-  // 存为共识跟着每个共识代码块走（仓库 0b40b56）：一块一个按钮，
-  // 他亲手点即点头，存过的变「已存为共识」禁用，多条各存各的。
-  // 服务端已存清单 + 本地刚存的；巡帖与Muse只能提议，入记忆必须
-  // 他点头。
+  // 共识确认跟着每个共识代码块走（仓库 0b40b56，三按钮）：点头
+  // 存共识、点评、不要了，多条各确认各的，确认后块只剩已点头/
+  // 已不用。服务端已点头/已不用清单 + 本地刚确认的；巡帖与Muse
+  // 只能提议，入记忆必须他点头。
   const [savedHintsLocal, setSavedHintsLocal] = useState<Set<string>>(new Set());
+  const [dismissedHintsLocal, setDismissedHintsLocal] = useState<Set<string>>(new Set());
   // 引用稳定，气泡 memo 才拦得住轮询重渲，只追加新气泡。
   const savedHints = useMemo(
     () => new Set([...(data?.savedHints ?? []), ...savedHintsLocal]),
     [data?.savedHints, savedHintsLocal],
   );
+  const dismissedHints = useMemo(
+    () =>
+      new Set(
+        [...(data?.dismissedHints ?? []), ...dismissedHintsLocal].filter(
+          (hint) => !savedHints.has(hint),
+        ),
+      ),
+    [data?.dismissedHints, dismissedHintsLocal, savedHints],
+  );
+  // 点评模式指的那条已经确认掉了（点头/不用），模式自动退出
+  // （渲染时推导，同改稿模式口径）。
+  const effectiveReviseConsensusHint =
+    reviseConsensusHint !== null &&
+    !savedHints.has(reviseConsensusHint) &&
+    !dismissedHints.has(reviseConsensusHint)
+      ? reviseConsensusHint
+      : null;
   const markConsensus = useMutation({
     ...STAY_PUT_MUTATION,
     mutationFn: (hint: string) =>
@@ -9096,6 +9140,57 @@ const ThreadView = memo(function ThreadView({
     (hint: string) => markConsensus.mutate(hint),
     [markConsensus.mutate],
   );
+  const dismissConsensus = useMutation({
+    ...STAY_PUT_MUTATION,
+    mutationFn: (hint: string) =>
+      api.dismissConsensusProposal({ bbsId, hint: hint.slice(0, 1000) }),
+    onSuccess: (result, hint) => {
+      if (result.ok) {
+        setDismissedHintsLocal((prev) => new Set(prev).add(hint));
+        setNotice("");
+      } else {
+        setNotice(result.reason ? tServer(result.reason) : t("没标上，再试一次。"));
+      }
+      queryClient.invalidateQueries({ queryKey: ["consensus"] });
+      invalidateThread();
+    },
+    onError: () => setNotice(t("没标上，再试一次。")),
+  });
+  const dismissConsensusProposal = useCallback(
+    (hint: string) => dismissConsensus.mutate(hint),
+    [dismissConsensus.mutate],
+  );
+  // 点评意见发出去：意见进讨论串，旧版标已不用，她重写一版提议。
+  // 没叫到她就放开输入，意见在串里，他再发一句她照样重写。
+  const reviseConsensus = useMutation({
+    ...STAY_PUT_MUTATION,
+    mutationFn: (args: { hint: string; feedback: string }) =>
+      api.reviseConsensusProposal({ bbsId, ...args }),
+    onSuccess: (result, args) => {
+      if (result.id) {
+        setDismissedHintsLocal((prev) => new Set(prev).add(args.hint));
+      }
+      if (!result.dispatched) {
+        setWaiting(null);
+        if (result.id) setReleasedForId(result.id);
+        setNotice(
+          result.reason
+            ? tf("{reason}，意见没发出去。", { reason: tServer(result.reason) })
+            : t("意见记下了，但没叫到{muse}，旧版已经不用了，再发一句让{pronoun}重写。"),
+        );
+      } else {
+        setNotice("");
+      }
+      queryClient.invalidateQueries({ queryKey: ["consensus"] });
+      invalidateThread();
+    },
+    onError: (_error, args) => {
+      setWaiting(null);
+      composerRef.current?.setText(args.feedback);
+      setReviseConsensusHint(args.hint);
+      setNotice(t("没发出去，意见放回输入框了，再试一次。"));
+    },
+  });
 
   // 发出即进等待态：输入框清空让占位显示「Muse在想…」、停用输入与
   // 发送/拟稿、收起键盘、展开浮坞看着她回。她的回复落地才恢复。
@@ -9104,21 +9199,33 @@ const ThreadView = memo(function ThreadView({
     0,
   );
   const sendMessage = (body: string) => {
-    if (!body || thinking || send.isPending || reviseDraft.isPending) return;
-    // 改稿模式下发的是修改意见，不是聊聊：正文由Muse重写。
+    if (
+      !body ||
+      thinking ||
+      send.isPending ||
+      reviseDraft.isPending ||
+      reviseConsensus.isPending
+    )
+      return;
+    // 改稿/点评模式下发的是意见，不是聊聊：正文/提议由Muse重写。
     const revising = effectiveReviseDraftId;
-    if (!revising) sendClickRef.current = { atMs: Date.now(), chars: body.length };
+    const revisingConsensus = effectiveReviseConsensusHint;
+    if (!revising && !revisingConsensus)
+      sendClickRef.current = { atMs: Date.now(), chars: body.length };
     setWaiting({
-      kind: revising ? "revise" : "reply",
+      kind: revising ? "revise" : revisingConsensus ? "consensusRevise" : "reply",
       baselineId: lastDiscussionId,
       since: Date.now(),
     });
     setReviseDraftId(null);
+    setReviseConsensusHint(null);
     composerRef.current?.clear();
     composerRef.current?.blur();
     if (!chatOpen) setDockAnimate(true);
     setChatOpen(true);
     if (revising) reviseDraft.mutate({ id: revising, feedback: body });
+    else if (revisingConsensus)
+      reviseConsensus.mutate({ hint: revisingConsensus, feedback: body });
     else send.mutate(body);
   };
   // 发送回调恒定引用转一手：ChatComposer memo 不因帖子页重渲跟着动。
@@ -9128,12 +9235,16 @@ const ThreadView = memo(function ThreadView({
     (body: string) => sendMessageRef.current(body),
     [],
   );
-  const onComposerEscape = useCallback(() => setReviseDraftId(null), []);
+  const onComposerEscape = useCallback(() => {
+    setReviseDraftId(null);
+    setReviseConsensusHint(null);
+  }, []);
   const requestDraftNow = () => {
     if (thinking || requestDraft.isPending) return;
     const instruction = (composerRef.current?.getText() ?? "").trim();
     setWaiting({ kind: "draft", baselineId: lastDiscussionId, since: Date.now() });
     setReviseDraftId(null);
+    setReviseConsensusHint(null);
     composerRef.current?.clear();
     composerRef.current?.blur();
     if (!chatOpen) setDockAnimate(true);
@@ -9153,6 +9264,19 @@ const ThreadView = memo(function ThreadView({
     if (thinkingRef.current) return;
     const next = effectiveReviseRef.current === id ? null : id;
     setReviseDraftId(next);
+    if (next) setReviseConsensusHint(null);
+    if (!chatOpenRef.current) setDockAnimate(true);
+    setChatOpen(true);
+    if (next) requestAnimationFrame(() => composerRef.current?.focus());
+  }, []);
+  // 共识点评同口径：进点评模式输入框说意见，再点同一条退出。
+  const effectiveReviseConsensusRef = useRef(effectiveReviseConsensusHint);
+  effectiveReviseConsensusRef.current = effectiveReviseConsensusHint;
+  const toggleReviseConsensus = useCallback((hint: string) => {
+    if (thinkingRef.current) return;
+    const next = effectiveReviseConsensusRef.current === hint ? null : hint;
+    setReviseConsensusHint(next);
+    if (next) setReviseDraftId(null);
     if (!chatOpenRef.current) setDockAnimate(true);
     setChatOpen(true);
     if (next) requestAnimationFrame(() => composerRef.current?.focus());
@@ -9476,7 +9600,6 @@ const ThreadView = memo(function ThreadView({
               ref={dockRef}
               id="thread-chat-panel"
               aria-label={t("和{muse}讨论")}
-              style={dockHeight ? { height: dockHeight } : undefined}
               className={`mb-3 flex origin-bottom-right flex-col overflow-hidden rounded-[22px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_10px_36px_rgba(16,22,35,0.28)] [transform:translateZ(0)] ${dockAnimate ? "animate-[dock-in_240ms_ease-out]" : ""}`}
             >
               <MountLog component="thread_chat_panel" bbsId={bbsId} />
@@ -9528,7 +9651,7 @@ const ThreadView = memo(function ThreadView({
                       闪刷；svh 不随键盘动。 */}
                   <div
                     ref={historyRef}
-                    className="max-h-[min(46svh,400px)] min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3 [overflow-anchor:none] [scrollbar-gutter:stable] [contain:layout_paint_style]"
+                    className="max-h-[min(58svh,520px)] min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-4 py-3 [overflow-anchor:none] [scrollbar-gutter:stable] [contain:layout_paint_style]"
                   >
                     {/* Muse的气泡整宽，与稿件框、输入框同一条边线
                         （仓库 0ceb9a5）：不再留头像列顶窄内容，
@@ -9546,12 +9669,21 @@ const ThreadView = memo(function ThreadView({
                           : t("翻楼中…")
                       }
                       savedHints={savedHints}
+                      dismissedHints={dismissedHints}
                       savingHint={
                         markConsensus.isPending
                           ? (markConsensus.variables ?? null)
                           : null
                       }
+                      dismissingHint={
+                        dismissConsensus.isPending
+                          ? (dismissConsensus.variables ?? null)
+                          : null
+                      }
                       onSaveConsensus={saveConsensus}
+                      onDismissConsensus={dismissConsensusProposal}
+                      reviseConsensusHint={effectiveReviseConsensusHint}
+                      onReviseConsensus={toggleReviseConsensus}
                       maxFloor={card?.postsCount}
                       onJumpFloor={jumpToPostStable}
                       onOpenThreadRef={onOpenThreadRefStable}
@@ -9592,13 +9724,25 @@ const ThreadView = memo(function ThreadView({
                         ? waitingPlaceholder
                         : effectiveReviseDraftId
                           ? t("说说这版哪里不对，{pronoun}来改…（再点「点评」取消）")
-                          : t("跟{muse}聊聊这帖…")
+                          : effectiveReviseConsensusHint
+                            ? t("说说这条共识哪里不对，{pronoun}来改…（再点「点评」取消）")
+                            : t("跟{muse}聊聊这帖…")
                   }
                   disabled={thinking || !card}
                   sendDisabled={
-                    thinking || !card || send.isPending || reviseDraft.isPending
+                    thinking ||
+                    !card ||
+                    send.isPending ||
+                    reviseDraft.isPending ||
+                    reviseConsensus.isPending
                   }
-                  sendLabel={effectiveReviseDraftId ? t("发送改稿意见") : t("发送")}
+                  sendLabel={
+                    effectiveReviseDraftId
+                      ? t("发送改稿意见")
+                      : effectiveReviseConsensusHint
+                        ? t("发送点评意见")
+                        : t("发送")
+                  }
                   visible={chatOpen}
                   herLastText={
                     [...(data?.discussion ?? [])]
@@ -9624,12 +9768,13 @@ type DiscussionMsg = ThreadData["discussion"][number];
 // Muse给可执行的建议时用 ```text 代码块包好自包含文本（生成指令在
 // prompts.ts discussionPrompt）：气泡里渲染成带复制钮的块，他点一下
 // 就能拿去聊天框继续研究、执行。寻常聊天没有代码块，照常排字。
-// 共识提议块（以「共识：」开头）后面跟它自己的「存为共识」钮
-// （仓库 0b40b56）：聊下去有多条就各存各的，存过的变「已存为共识」
-// 禁用，面板头不再放一个总按钮。没用代码块包、裸着以「共识：」
-// 开头的段落也给钮（仓库 e8cfbc7）——新提议必有确认按钮，不靠她
-// 记得包代码块。随处聊与帖子讨论共用这一套渲染，存的时候各带
-// 自己的 threadId（随处聊是 0）。
+// 共识提议块（以「共识：」开头）后面跟它自己的三个钮（仓库
+// 0b40b56，2026-12-29 他定对齐拟稿）：点头存共识、点评、不要了；
+// 点评进输入框给意见她重写提议，点头/不要后块只剩「已点头」/
+// 「已不用」。聊下去有多条就各确认各的，面板头不放总按钮。没用
+// 代码块包、裸着以「共识：」开头的段落也给钮（仓库 e8cfbc7）
+// ——新提议必有确认按钮，不靠她记得包代码块。随处聊与帖子讨论
+// 共用这一套渲染，确认的时候各带自己的 threadId（随处聊是 0）。
 const CONSENSUS_START = /^\s*(?:>\s*)?(?:\*\*|__)?\s*共识[:：]/;
 function normalizeConsensusHint(text: string): string {
   return text
@@ -9643,16 +9788,28 @@ function normalizeConsensusHint(text: string): string {
 function DiscussionBody({
   body,
   savedHints,
+  dismissedHints,
   savingHint,
+  dismissingHint,
   onSaveConsensus,
+  onDismissConsensus,
+  reviseConsensusHint,
+  onReviseConsensus,
+  thinking,
   maxFloor,
   onJumpFloor,
   onOpenThreadRef,
 }: {
   body: string;
   savedHints: Set<string>;
+  dismissedHints: Set<string>;
   savingHint: string | null;
+  dismissingHint: string | null;
   onSaveConsensus: (hint: string) => void;
+  onDismissConsensus: (hint: string) => void;
+  reviseConsensusHint: string | null;
+  onReviseConsensus: (hint: string) => void;
+  thinking: boolean;
   maxFloor?: number;
   onJumpFloor?: (floor: number) => void;
   onOpenThreadRef?: (ref: ThreadRef) => void;
@@ -9666,8 +9823,14 @@ function DiscussionBody({
             key={i}
             text={part.replace(/\n$/, "")}
             savedHints={savedHints}
+            dismissedHints={dismissedHints}
             savingHint={savingHint}
+            dismissingHint={dismissingHint}
             onSaveConsensus={onSaveConsensus}
+            onDismissConsensus={onDismissConsensus}
+            reviseConsensusHint={reviseConsensusHint}
+            onReviseConsensus={onReviseConsensus}
+            thinking={thinking}
           />
         ) : part ? (
           <span key={i}>
@@ -9703,8 +9866,14 @@ function DiscussionBody({
                         key={k}
                         text={seg.text}
                         savedHints={savedHints}
+                        dismissedHints={dismissedHints}
                         savingHint={savingHint}
+                        dismissingHint={dismissingHint}
                         onSaveConsensus={onSaveConsensus}
+                        onDismissConsensus={onDismissConsensus}
+                        reviseConsensusHint={reviseConsensusHint}
+                        onReviseConsensus={onReviseConsensus}
+                        thinking={thinking}
                       />
                     ) : seg.text ? (
                       <span key={k} className="whitespace-pre-line">
@@ -9731,13 +9900,25 @@ function DiscussionBody({
 function CodeBlock({
   text,
   savedHints,
+  dismissedHints,
   savingHint,
+  dismissingHint,
   onSaveConsensus,
+  onDismissConsensus,
+  reviseConsensusHint,
+  onReviseConsensus,
+  thinking,
 }: {
   text: string;
   savedHints: Set<string>;
+  dismissedHints: Set<string>;
   savingHint: string | null;
+  dismissingHint: string | null;
   onSaveConsensus: (hint: string) => void;
+  onDismissConsensus: (hint: string) => void;
+  reviseConsensusHint: string | null;
+  onReviseConsensus: (hint: string) => void;
+  thinking: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -9776,20 +9957,67 @@ function CodeBlock({
         (() => {
           const hint = normalizeConsensusHint(text);
           const saved = savedHints.has(hint);
+          const dismissed = !saved && dismissedHints.has(hint);
+          // 确认过的只剩结果一枚（同拟稿发出/不要后的落款位）：
+          // 已点头金字、已不用灰字，不再摆钮。
+          if (saved || dismissed) {
+            return (
+              <div className="flex min-h-[36px] items-center px-3.5 pb-3">
+                <span
+                  role="status"
+                  aria-label={
+                    saved
+                      ? t("这条共识已存下，下次同步提炼进{muse}的记忆")
+                      : t("这条共识已经不用了")
+                  }
+                  className={`rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[13px] ${
+                    saved ? "text-[var(--gold)]" : "text-[var(--dim)]"
+                  }`}
+                >
+                  {saved ? t("已点头") : t("已不用")}
+                </span>
+              </div>
+            );
+          }
+          const reviseActive = reviseConsensusHint === hint;
           return (
-            <div className="px-3.5 pb-3">
+            <div className="flex min-h-[36px] flex-wrap items-center gap-1.5 px-3.5 pb-3">
               <button
                 type="button"
                 onClick={() => onSaveConsensus(hint)}
-                disabled={saved || savingHint === hint}
-                aria-label={
-                  saved
-                    ? t("这条共识已存下，下次同步提炼进{muse}的记忆")
-                    : t("把这条共识存下来，点头后提炼进{muse}的记忆")
-                }
-                className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[13px] text-[var(--gold)] disabled:opacity-50"
+                disabled={thinking || savingHint === hint || dismissingHint === hint}
+                aria-label={t("把这条共识存下来，点头后提炼进{muse}的记忆")}
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50"
               >
-                {saved ? t("已存为共识") : savingHint === hint ? t("存着…") : t("存为共识")}
+                <Icon d={ICONS.check} size={14} />
+                {savingHint === hint ? t("存着…") : t("点头存共识")}
+              </button>
+              <button
+                type="button"
+                onClick={() => onReviseConsensus(hint)}
+                disabled={thinking}
+                aria-pressed={reviseActive}
+                aria-label={
+                  reviseActive
+                    ? t("取消点评")
+                    : t("点评：在输入框说意见，{muse}重写提议")
+                }
+                className={`whitespace-nowrap rounded-full border px-3 py-1.5 text-sm disabled:opacity-50 ${
+                  reviseActive
+                    ? "border-[var(--gold)] text-[var(--gold)]"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                {t("点评")}
+              </button>
+              <button
+                type="button"
+                onClick={() => onDismissConsensus(hint)}
+                disabled={thinking || dismissingHint === hint || savingHint === hint}
+                aria-label={t("不要这条共识提议")}
+                className="whitespace-nowrap rounded-full border border-[var(--border)] px-3 py-1.5 text-sm text-[var(--dim)] disabled:opacity-50"
+              >
+                {t("不要了")}
               </button>
             </div>
           );
@@ -10528,7 +10756,7 @@ function ProfilePanel({
             {t("讨论里认同的东西，你点头后提炼进{muse}的记忆，以后动手时想得起。只留在茶水间和记忆里，永不进公开帖。")}
           </p>
           {consensus.data && consensus.data.items.length === 0 && (
-            <p className="py-4 text-sm text-[var(--dim)]">{t("还没有。讨论里聊出认同的，点「存为共识」。")}</p>
+            <p className="py-4 text-sm text-[var(--dim)]">{t("还没有。讨论里聊出认同的，点「点头存共识」。")}</p>
           )}
           <ul className="mt-2 divide-y divide-[var(--border)]">
             {(consensus.data?.items ?? []).map((c) => (

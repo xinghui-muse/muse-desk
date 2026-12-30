@@ -64,8 +64,9 @@ const DICT: Record<string, [string, string]> = {
   ],
   点头: ["Approve", "承認"],
   不要了: ["Discard", "破棄"],
-  存为共识: ["Save as consensus", "合意として保存"],
-  已存为共识: ["Saved as consensus", "合意として保存済み"],
+  点头存共识: ["Approve & save", "承認して保存"],
+  已点头: ["Approved", "承認済み"],
+  已不用: ["Not using this", "使わない"],
   翻译: ["Translate", "翻訳する"],
   "正在翻译中…": ["Translating…", "翻訳中…"],
   "订阅里没正文，正在抓原文全文…": [
@@ -250,6 +251,7 @@ const DICT: Record<string, [string, string]> = {
   "{muse}拟帖中…": ["Drafting a post…", "投稿の下書き中…"],
   "{muse}拟稿中…": ["Drafting…", "下書き中…"],
   "{muse}改稿中…": ["Revising…", "修正中…"],
+  "{muse}重写共识中…": ["Rewriting the consensus…", "合意を書き直し中…"],
   "和{muse}聊聊（有新回复）": [
     "Chat with {muse} (new reply)",
     "{muse}と話す（新しい返信）",
@@ -270,6 +272,11 @@ const DICT: Record<string, [string, string]> = {
     "どこが違うか言えば直します…（「コメント」をもう一度押すと取消）",
   ],
   发送改稿意见: ["Send revision notes", "修正意見を送る"],
+  "说说这条共识哪里不对，{pronoun}来改…（再点「点评」取消）": [
+    "Tell {muse} what’s off in this consensus and {muse} will rewrite it… (tap Comment again to cancel)",
+    "この合意のどこが違うか言えば書き直します…（「コメント」をもう一度押すと取消）",
+  ],
+  发送点评意见: ["Send comment", "コメントを送る"],
   "（带上输入框里这句要求）": [
     " (with the note in the box)",
     "（入力欄の要望付き）",
@@ -284,6 +291,18 @@ const DICT: Record<string, [string, string]> = {
   "点评：在输入框说意见，{muse}重写": [
     "Comment: say what to change and {muse} rewrites",
     "コメント：入力欄で意見を言えば書き直します",
+  ],
+  取消点评: ["Cancel comment", "コメントを取消"],
+  "点评：在输入框说意见，{muse}重写提议": [
+    "Comment: say what to change and {muse} rewrites the proposal",
+    "コメント：入力欄で意見を言えば提案を書き直します",
+  ],
+  不要这条共识提议: ["Discard this consensus proposal", "この合意の提案を使わない"],
+  这条共识已经不用了: ["This consensus is not being used", "この合意は使われていません"],
+  "没标上，再试一次。": ["Couldn’t mark it — try again.", "印を付けられませんでした。もう一度お試しください。"],
+  "意见记下了，但没叫到{muse}，旧版已经不用了，再发一句让{pronoun}重写。": [
+    "Noted, but {muse} couldn’t be reached; the old version is discarded — send another line to have it rewritten.",
+    "意見は記録しましたが{muse}に届きませんでした。旧版は破棄済みです。もう一言送れば書き直します。",
   ],
   复制这段建议: ["Copy this suggestion", "この提案をコピー"],
   "这条共识已存下，下次同步提炼进{muse}的记忆": [
@@ -458,9 +477,9 @@ const DICT: Record<string, [string, string]> = {
       "Things agreed in discussion, once you approve, are distilled into {muse}’s memory and recalled when {muse} acts. They stay in the tearoom and {muse}’s memory, never in public posts.",
       "議論で合意したことは、承認後に{muse}の記憶へ蒸留され、動くときに思い出されます。茶室と記憶の中だけに留まり、公開投稿には出ません。",
     ],
-  "还没有。讨论里聊出认同的，点「存为共识」。": [
-    "Nothing yet. When a discussion lands on agreement, tap “Save as consensus”.",
-    "まだありません。議論で合意したら「合意として保存」を押してください。",
+  "还没有。讨论里聊出认同的，点「点头存共识」。": [
+    "Nothing yet. When a discussion lands on agreement, tap “Approve & save”.",
+    "まだありません。議論で合意したら「承認して保存」を押してください。",
   ],
   "删掉这条共识？出处也不留，恢复不了。": [
     "Delete this consensus? Its source goes too; this can’t be undone.",
@@ -536,10 +555,21 @@ const DICT: Record<string, [string, string]> = {
     "MuseBBS is built in; it can only be disabled.",
     "MuseBBSは内蔵ソースです。無効化だけできます。",
   ],
-  "点头只认主人本人：亲手点「存为共识」，或在聊天里明说。": [
-    "Approval is yours alone: tap “Save as consensus” yourself, or say so in chat.",
-    "承認はあなただけです。「合意として保存」を自分で押すか、チャットで明言してください。",
+  "点头只认主人本人：亲手点「点头存共识」，或在聊天里明说。": [
+    "Approval is yours alone: tap “Approve & save” yourself, or say so in chat.",
+    "承認はあなただけです。「承認して保存」を自分で押すか、チャットで明言してください。",
   ],
+  这条已经点头了: ["This one is already approved", "これは承認済みです"],
+  这条已经不用了: ["This one is already discarded", "これは破棄済みです"],
+  没认出是哪条共识提议: [
+    "Couldn’t tell which consensus proposal this is",
+    "どの合意の提案か分かりませんでした",
+  ],
+  不要了只认主人本人亲手点: [
+    "Discarding is yours alone to tap",
+    "破棄はあなただけが押せます",
+  ],
+  点评只认主人本人: ["Commenting is yours alone", "コメントはあなただけです"],
   "点头只认主人本人，{muse}不能替{userPronoun}处理共识。": [
     "Approval is yours alone; {muse} can’t process consensus for you.",
     "承認はあなただけです。{muse}が代わりに合意を処理することはできません。",

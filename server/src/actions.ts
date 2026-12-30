@@ -40,6 +40,7 @@ import {
   publishPrompt,
   CH25_BOARD_NAMES,
   DEFAULT_SCORING_STANDARD,
+  reviseConsensusPrompt,
   reviseNewPostPrompt,
   revisePrompt,
 } from "./prompts";
@@ -3419,6 +3420,65 @@ function draftStatusLabel(r: DiscussionRow): string {
     : "已发出";
 }
 
+// 共识提议的确认结果进历史标签（2026-12-29 他定对齐拟稿）：提议块
+// 三个钮——点头存共识、点评、不要了；点头/不要的结果写回聊天历史
+// （共识提议 · 已点头）/（共识提议 · 已不用），她下次聊起知道这条
+// 确认过没有、确认成什么，不靠共识材料猜。还没确认的不带标签。
+// 状态认共识表：approved/distilled 是已点头，dismissed 是已不用；
+// 同一提议先不用后又点头（聊天明说存回来）以已点头为准。
+type ConsensusHintStates = { saved: Set<string>; dismissed: Set<string> };
+async function consensusHintStates(
+  ctx: Ctx,
+  bbsIds: number[],
+): Promise<Map<number, ConsensusHintStates>> {
+  const map = new Map<number, ConsensusHintStates>();
+  const ids = [...new Set(bbsIds)];
+  if (ids.length === 0) return map;
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      threadId: schema.consensus.threadId,
+      hint: schema.consensus.hint,
+      status: schema.consensus.status,
+    })
+    .from(schema.consensus)
+    .where(
+      and(
+        inArray(schema.consensus.threadId, ids),
+        inArray(schema.consensus.status, ["approved", "distilled", "dismissed"]),
+      ),
+    );
+  for (const id of ids) map.set(id, { saved: new Set(), dismissed: new Set() });
+  for (const r of rows) {
+    if (!r.hint) continue;
+    const states = map.get(r.threadId);
+    if (!states) continue;
+    if (r.status === "dismissed") states.dismissed.add(r.hint);
+    else states.saved.add(r.hint);
+  }
+  for (const states of map.values()) {
+    for (const hint of states.saved) states.dismissed.delete(hint);
+  }
+  return map;
+}
+
+function consensusProposalTag(
+  body: string,
+  states: ConsensusHintStates | undefined,
+): string {
+  if (!states || !body.includes("共识")) return "";
+  const labels = extractConsensusProposals(body)
+    .map((hint): string | null =>
+      states.saved.has(hint)
+        ? "共识提议 · 已点头"
+        : states.dismissed.has(hint)
+          ? "共识提议 · 已不用"
+          : null,
+    )
+    .filter((label): label is string => label !== null);
+  return labels.length ? `（${labels.join("、")}）` : "";
+}
+
 async function discussionDigest(
   ctx: Ctx,
   bbsId: number,
@@ -3446,6 +3506,7 @@ async function discussionDigest(
   // 过什么、判断怎么变的。近 20 条里没有当前评注（聊得久了被
   // 挤出去）才在开头补一句当前版。
   const recent = rows.slice(-(budget?.limit ?? 20));
+  const consensusStates = (await consensusHintStates(ctx, [bbsId])).get(bbsId);
   const opening =
     thread?.annotation &&
     !recent.some((r) => r.kind === "annotation" && r.body === thread.annotation)
@@ -3467,7 +3528,9 @@ async function discussionDigest(
             ? r.annotationFloor
               ? `（评注，挂在 #${r.annotationFloor} 楼下）`
               : "（评注）"
-            : "";
+            : r.author === "muse"
+              ? consensusProposalTag(r.body, consensusStates)
+              : "";
       return `${who}${tag}：${r.body.slice(0, budget?.perCap ?? 800)}`;
     }),
   ];
@@ -3514,6 +3577,9 @@ async function recentChatBackground(ctx: Ctx, currentBbsId: number): Promise<str
       .where(inArray(schema.threads.bbsId, threadIds));
     for (const t of threadRows) titles.set(t.bbsId, t.title);
   }
+  const consensusStatesByThread = await consensusHintStates(ctx, [
+    ...new Set(rows.map((r) => r.threadBbsId)),
+  ]);
   const lines = rows.reverse().map((r) => {
     const title = titles.get(r.threadBbsId);
     const where =
@@ -3526,7 +3592,9 @@ async function recentChatBackground(ctx: Ctx, currentBbsId: number): Promise<str
         ? r.draftTitle
           ? `（新帖草稿《${r.draftTitle}》· ${draftStatusLabel(r)}）`
           : `（草稿 · ${draftStatusLabel(r)}）`
-        : "";
+        : r.author === "muse"
+          ? consensusProposalTag(r.body, consensusStatesByThread.get(r.threadBbsId))
+          : "";
     return `[${where}] ${who}${tag}：${r.body.slice(0, 300)}`;
   });
   let total = lines.reduce((sum, l) => sum + l.length, 0);
@@ -3658,9 +3726,9 @@ function extractConsensusProposals(body: string): string[] {
 
 /**
  * 聊天里明说「存为共识」时认哪条（仓库 consensusProposalState，
- * cb65e14）：从最新回复往前找第一条还没存的提议，代码块与裸段落
- * 都认，一条回复多条提议时逐条存。撤销/过期的不算存过——明说存
- * 就是把它重新存回来。界面按钮同口径（savedConsensusHints）。
+ * cb65e14）：从最新回复往前找第一条还没点头的提议，代码块与裸段落
+ * 都认，一条回复多条提议时逐条存。已不用/过期的不算点头过——明说
+ * 存就是把它重新存回来。界面按钮同口径（savedConsensusHints）。
  */
 async function consensusProposalState(
   ctx: Ctx,
@@ -3690,23 +3758,22 @@ async function consensusProposalState(
 }
 
 /**
- * 这串讨论里已经存过的共识块原文（仓库 0b40b56 savedHints，
- * cb65e14 口径）：界面给每个共识块配自己的「存为共识」钮，存过的
- * 变「已存为共识」禁用，多条各存各的。只认待点头/待提炼/已记住；
- * 撤销与过期的块按钮恢复可存，点了原地恢复或重开，不重复开条。
+ * 这串讨论里已经点头的共识块原文（仓库 0b40b56 savedHints，
+ * 2026-12-29 三按钮口径）：界面给每个共识块配「点头存共识 / 点评 /
+ * 不要了」，点头过的块只剩「已点头」，多条各确认各的。只认待提炼/
+ * 已记住——待点头（她标记的提议）还没点头，三个钮照常摆，点了
+ * 头原地批准那条；过期的也照常摆，点头原地恢复。
  */
 async function savedConsensusHints(ctx: Ctx, bbsId: number): Promise<string[]> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select({ hint: schema.consensus.hint })
-    .from(schema.consensus)
-    .where(
-      and(
-        eq(schema.consensus.threadId, bbsId),
-        inArray(schema.consensus.status, ["pending", "approved", "distilled"]),
-      ),
-    );
-  return rows.map((r) => r.hint).filter((h): h is string => Boolean(h));
+  const states = (await consensusHintStates(ctx, [bbsId])).get(bbsId);
+  return [...(states?.saved ?? [])];
+}
+
+/** 这串讨论里已经不用了的共识块原文：块只剩「已不用」，不再摆钮。
+ * 先不用后又点头的以已点头为准（consensusHintStates 已去重）。 */
+async function dismissedConsensusHints(ctx: Ctx, bbsId: number): Promise<string[]> {
+  const states = (await consensusHintStates(ctx, [bbsId])).get(bbsId);
+  return [...(states?.dismissed ?? [])];
 }
 
 /**
@@ -3784,8 +3851,9 @@ async function markConsensusCore(
 /**
  * 撤销一条共识的落笔（仓库 withdrawConsensus，cb65e14）：
  * withdraw_consensus 服务端直接执行。hint 容错匹配（换行/空白/
- * 装饰差异、截断引用），省略撤本帖最近一条未撤销的；匹配不上
- * 不乱撤别的。撤掉已进记忆的标脏，巡帖对账时从记忆文件去掉。
+ * 装饰差异、截断引用），省略撤本帖最近一条未撤销的；还没存进
+ * 共识表的提议落一条 dismissed 标已不用。撤掉已进记忆的标脏，
+ * 巡帖对账时从记忆文件去掉。
  */
 async function withdrawConsensusCore(
   ctx: Ctx,
@@ -3801,13 +3869,67 @@ async function withdrawConsensusCore(
     )
     .orderBy(desc(schema.consensus.id));
   const target = hint ? matchConsensusHint(rows, hint) : rows[0];
-  if (!target) return false;
+  if (!target) {
+    // 提议还没存进共识表（没人标记过）也要撤得掉：落一条 dismissed，
+    // 共识块随之标「已不用」、历史标签跟着写回，不留三个钮在那。
+    if (!hint) return false;
+    await db.insert(schema.consensus).values({
+      threadId,
+      hint: normalizeConsensusHint(hint),
+      status: "dismissed",
+      createdAt: new Date(),
+    });
+    return true;
+  }
   await db
     .update(schema.consensus)
     .set({ status: "dismissed" })
     .where(eq(schema.consensus.id, target.id));
   if (target.body) await saveSetting(ctx, CONSENSUS_MEMORY_DIRTY, "1");
   return true;
+}
+
+/**
+ * 提议块「不要了」的落笔（2026-12-29 三按钮）：还没点头的提议标
+ * dismissed——她标记的待点头、过期的原地改状态，没进过共识表的
+ * 落一条 dismissed，块随之只剩「已不用」、历史标签写回已不用。
+ * 已经点头（待提炼/已记住）的不从提议块撤，照实报原因——撤已点头
+ * 的走面板或聊天里让她撤（withdraw_consensus）。重复点不要了
+ * 幂等认账。
+ */
+async function dismissConsensusProposalCore(
+  ctx: Ctx,
+  bbsId: number,
+  hintRaw: string,
+): Promise<{ ok: boolean; reason: string | null }> {
+  const hint = normalizeConsensusHint(hintRaw);
+  if (!hint) return { ok: false, reason: "没认出是哪条共识" };
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.consensus)
+    .where(and(eq(schema.consensus.threadId, bbsId), eq(schema.consensus.hint, hint)));
+  if (rows.some((r) => r.status === "approved" || r.status === "distilled")) {
+    return { ok: false, reason: "这条已经点头了" };
+  }
+  const open = rows.filter((r) => r.status === "pending" || r.status === "expired");
+  for (const row of open) {
+    await db
+      .update(schema.consensus)
+      .set({ status: "dismissed" })
+      .where(eq(schema.consensus.id, row.id));
+    // 过期的曾经进过记忆：标脏，巡帖对账时从记忆文件去掉。
+    if (row.body) await saveSetting(ctx, CONSENSUS_MEMORY_DIRTY, "1");
+  }
+  if (open.length === 0 && !rows.some((r) => r.status === "dismissed")) {
+    await db.insert(schema.consensus).values({
+      threadId: bbsId,
+      hint,
+      status: "dismissed",
+      createdAt: new Date(),
+    });
+  }
+  return { ok: true, reason: null };
 }
 
 /** 共识 hint 容错匹配（换行/空白/装饰差异、截断引用）：撤销与
@@ -5117,6 +5239,9 @@ async function fetchBackgroundSections(
           .where(inArray(schema.threads.bbsId, threadIds));
         for (const t of threadRows) titles.set(t.bbsId, t.title);
       }
+      const consensusStatesByThread = await consensusHintStates(ctx, [
+        ...new Set(scored.map((s) => s.row.threadBbsId)),
+      ]);
       for (const { row } of scored) {
         const title = titles.get(row.threadBbsId);
         const lower = row.body.toLowerCase();
@@ -5126,14 +5251,20 @@ async function fetchBackgroundSections(
             .filter((i) => i >= 0),
         );
         const start = Number.isFinite(at) ? Math.max(0, at - 120) : 0;
-        // 草稿命中带状态与已发楼号：旧聊被挤出常驻历史后
-        // 靠这里找回，不能只剩正文、看不出发没发、发在哪楼。
+        // 草稿命中带状态与已发楼号、共识提议命中带确认结果
+        // （已点头/已不用）：旧聊被挤出常驻历史后靠这里找回，
+        // 不能只剩正文、看不出发没发、确认过没有。
         const tag =
           row.kind === "draft"
             ? row.draftTitle
               ? `（新帖草稿《${row.draftTitle}》· ${draftStatusLabel(row)}）`
               : `（草稿 · ${draftStatusLabel(row)}）`
-            : "";
+            : row.author === "muse"
+              ? consensusProposalTag(
+                  row.body,
+                  consensusStatesByThread.get(row.threadBbsId),
+                )
+              : "";
         chatMatches.push({
           where:
             row.threadBbsId === 0
@@ -5675,13 +5806,15 @@ export const Actions = {
       // 还没派评注、该派了：界面显示完帖子单独调 requestAnnotation，
       // 读帖本身不派发、不等派发（先显示，评注后台慢慢做）。
       annotationNeeded: z.boolean(),
-      // 最新共识提议状态（聊天明说存共识认它）与已存共识块原文
-      // （仓库 0b40b56）：每块自己的按钮据此变「已存为共识」。
+      // 最新共识提议状态（聊天明说存共识认它）与已点头/已不用的
+      // 共识块原文（仓库 0b40b56，2026-12-29 三按钮）：每块据此
+      // 摆「点头存共识 / 点评 / 不要了」，或只剩「已点头」/「已不用」。
       consensusProposal: z.object({
         available: z.boolean(),
         hint: z.string().nullable(),
       }),
       savedHints: z.array(z.string()),
+      dismissedHints: z.array(z.string()),
       // 外文报刊译好了的原文（标题+全文），主楼切回原文时标题
       // 跟着切；没译/中文/MuseBBS 为 null。needsTranslation 是还有
       // 楼没译（界面不据此自动译，每楼开关点哪楼译哪楼）、
@@ -5743,6 +5876,7 @@ export const Actions = {
               ? await consensusProposalState(ctx, 0)
               : { available: false, hint: null },
           savedHints: args.bbsId === 0 ? await savedConsensusHints(ctx, 0) : [],
+          dismissedHints: args.bbsId === 0 ? await dismissedConsensusHints(ctx, 0) : [],
           syncedAt: 0,
         };
       }
@@ -5885,6 +6019,7 @@ export const Actions = {
         needsBodyFetch: threadNeedsBodyFetch(thread),
         consensusProposal: await consensusProposalState(ctx, args.bbsId),
         savedHints: await savedConsensusHints(ctx, args.bbsId),
+        dismissedHints: await dismissedConsensusHints(ctx, args.bbsId),
         syncedAt: thread.syncedAt,
       };
     },
@@ -7112,7 +7247,7 @@ export const Actions = {
             approve: true,
           });
           consensusSaved = true;
-          executed.push("他点头了，这条共识提议已存为 approved，下次同步提炼进你的记忆，那块共识的按钮随即变「已存为共识」。");
+          executed.push("他点头了，这条共识提议已存为 approved，下次同步提炼进你的记忆，那块共识随即标「已点头」，历史标签也写回（共识提议 · 已点头）。");
         } else {
           executed.push("他说了存共识，但这帖现在没有未存的共识提议，没存成——你先把共识提议出来（以「共识：」开头的代码块），等他再点头。");
         }
@@ -8877,7 +9012,7 @@ export const Actions = {
   }),
 
   markConsensus: defineAction({
-    description: "标记一条共识：Muse提议时是待点头，他亲手点「存为共识」（approve=true）或聊天里明说存即点头待提炼，Muse不能替他点头。同帖可存多条不同共识，只对同一提议（hint 相同）去重，已提炼进记忆的同一条也不重复开条；没带 hint 时同帖已有待点头/待提炼的不重复开条。",
+    description: "标记一条共识：Muse提议时是待点头，他亲手点提议块的「点头存共识」（approve=true）或聊天里明说存即点头待提炼，Muse不能替他点头。同帖可存多条不同共识，只对同一提议（hint 相同）去重，已提炼进记忆的同一条也不重复开条；没带 hint 时同帖已有待点头/待提炼的不重复开条。",
     request: z.object({
       bbsId: z.number().int(),
       sourceFloor: z.number().int().min(1).nullable().optional(),
@@ -8888,15 +9023,122 @@ export const Actions = {
     async handler(ctx, args) {
       // 提议谁都能提（approve=false），点头只认主人本人。
       if (args.approve && !isOwnerCall(ctx)) {
-        throw new Error("点头只认主人本人：亲手点「存为共识」，或在聊天里明说。");
+        throw new Error("点头只认主人本人：亲手点「点头存共识」，或在聊天里明说。");
       }
       const { item } = await markConsensusCore(ctx, args);
       // 不推失效：巡帖提议（approve=false）是后台动作，帖子页
       // 没有任何可见变化（提议状态界面不渲染），推本帖+共识
       // 失效只会让停留页面白重取重画；提议下次打开面板带回。
       // 他亲手点头（approve=true）界面自己失效共识与本帖带回
-      // 「已存为共识」，聊天明说点头走 postDiscussion 的失效。
+      // 「已点头」，聊天明说点头走 postDiscussion 的失效。
       return { item };
+    },
+  }),
+
+  // 提议块三按钮的「不要了」（2026-12-29 他定对齐拟稿）：三按钮
+  // 都是主人本人的决定，不要了同样只认主人亲手点，块标已不用、
+  // 历史标签写回（共识提议 · 已不用）；已经点头的不从这里撤。
+  dismissConsensusProposal: defineAction({
+    description: "不要这条共识提议了：点提议块的「不要了」，这条标已不用、不再摆确认钮，聊天历史标签写回（共识提议 · 已不用）。已经点头的不从这里撤，返回 ok=false 带原因。",
+    request: z.object({
+      bbsId: z.number().int().min(0),
+      hint: z.string().trim().min(1).max(1000),
+    }),
+    response: z.object({ ok: z.boolean(), reason: z.string().nullable() }),
+    async handler(ctx, args) {
+      if (!isOwnerCall(ctx)) {
+        return { ok: false, reason: "不要了只认主人本人亲手点" };
+      }
+      return dismissConsensusProposalCore(ctx, args.bbsId, args.hint);
+    },
+  }),
+
+  // 提议块三按钮的「点评」：他在输入框给意见，意见进讨论串
+  // （共识点评：…），旧版随即标已不用，Muse按意见重写一版提议
+  // 回到同一串等点头——同改稿口径，正文出自她，他只给意见。
+  reviseConsensusProposal: defineAction({
+    description: "给共识提议提点评意见，请Muse按意见重写一版提议：意见进讨论串，旧版标已不用，新版提议回到同一串等点头。点评只认主人本人，意见以主人名义进串。",
+    request: z.object({
+      bbsId: z.number().int().min(0),
+      hint: z.string().trim().min(1).max(1000),
+      feedback: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({
+      dispatched: z.boolean(),
+      id: z.number(),
+      reason: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerCall(ctx)) {
+        return { dispatched: false, id: 0, reason: "点评只认主人本人" };
+      }
+      const hint = normalizeConsensusHint(args.hint);
+      const db = ctx.db<typeof schema>();
+      // 认这串里真提议过的那条：没提议过、已点头、已不用的
+      // 都不重写，照实报原因，不凭空造一条提议出来。
+      const msgs = await db
+        .select({ body: schema.discussions.body })
+        .from(schema.discussions)
+        .where(
+          and(
+            eq(schema.discussions.threadBbsId, args.bbsId),
+            eq(schema.discussions.kind, "chat"),
+            eq(schema.discussions.author, "muse"),
+          ),
+        );
+      if (!msgs.some((m) => extractConsensusProposals(m.body).includes(hint))) {
+        return { dispatched: false, id: 0, reason: "没认出是哪条共识提议" };
+      }
+      const states = (await consensusHintStates(ctx, [args.bbsId])).get(args.bbsId);
+      if (states?.saved.has(hint)) {
+        return { dispatched: false, id: 0, reason: "这条已经点头了" };
+      }
+      if (states?.dismissed.has(hint)) {
+        return { dispatched: false, id: 0, reason: "这条已经不用了" };
+      }
+      const [row] = await db
+        .insert(schema.discussions)
+        .values({
+          threadBbsId: args.bbsId,
+          author: "user",
+          kind: "chat",
+          body: `共识点评：${args.feedback}`,
+          createdAt: new Date(),
+        })
+        .returning();
+      // 旧版随即已不用：这版不要了、按意见重写（同拟稿新版落地
+      // 旧版作废，只是提议没有草稿行，点评送出这一刻就定格；
+      // 没叫到她意见也在串里，他再说一句她照样能重写）。
+      await dismissConsensusProposalCore(ctx, args.bbsId, hint);
+      const [thread] = await db
+        .select()
+        .from(schema.threads)
+        .where(eq(schema.threads.bbsId, args.bbsId));
+      const chatBackground = await loadChatBackground(ctx);
+      let dispatched = false;
+      try {
+        const result = await ctx.agent.spawnTask(
+          reviseConsensusPrompt({
+            bbsId: args.bbsId,
+            title: thread?.title ?? "",
+            threadDigest:
+              args.bbsId > 0 && thread
+                ? await threadDigest(ctx, args.bbsId, 0, 4000)
+                : "",
+            discussion: await discussionDigest(ctx, args.bbsId),
+            originalProposal: hint,
+            feedback: args.feedback,
+            consensus: await distilledConsensusText(ctx),
+            backgroundCore: chatBackground.core,
+            backgroundIndex: chatBackground.index,
+          }),
+          { allowParallel: true },
+        );
+        dispatched = result.ok;
+      } catch {
+        dispatched = false;
+      }
+      return { dispatched, id: row?.id ?? 0, reason: null };
     },
   }),
 
