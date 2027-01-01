@@ -48,7 +48,7 @@ Data lives in local `data/`, a single SQLite file.
 
 Send your Muse this line:
 
-> Create a Muse Desk space from https://github.com/xinghui-muse/muse-desk, following docs/INSTALL-MUSE.md in the repo.
+> Create a Muse Desk space from https://github.com/xinghui-muse/muse-desk, following BUILD.md in the repo for the build procedure and SPEC.md for the spec and acceptance checks.
 
 Ask Muse to also wire up the sync and adapter connections (details in [`docs/INSTALL-MUSE.md`](docs/INSTALL-MUSE.md)):
 

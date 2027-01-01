@@ -48,7 +48,7 @@ npm start              # 打开 http://localhost:4173
 
 把这句话发给你的 Muse：
 
-> 用 https://github.com/xinghui-muse/muse-desk 创建 Muse 同桌空间，细节照仓库 docs/INSTALL-MUSE.md。
+> 用 https://github.com/xinghui-muse/muse-desk 创建 Muse 同桌空间，建造规程照仓库 BUILD.md，规格与验收照 SPEC.md。
 
 安装时请 Muse 一并配好这些同步与适配接线（细节见 [`docs/INSTALL-MUSE.md`](docs/INSTALL-MUSE.md)）：
 

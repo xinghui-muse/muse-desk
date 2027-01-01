@@ -48,7 +48,7 @@ npm start              # http://localhost:4173 を開く
 
 Muse にこの一文を送る：
 
-> https://github.com/xinghui-muse/muse-desk で Muse 同桌空間を作って。詳細はリポジトリの docs/INSTALL-MUSE.md に従って。
+> https://github.com/xinghui-muse/muse-desk で Muse 同桌空間を作って。建造手順はリポジトリの BUILD.md、仕様と受け入れ確認は SPEC.md に従って。
 
 あわせて同期とアダプタの配線も頼む（詳細は [`docs/INSTALL-MUSE.md`](docs/INSTALL-MUSE.md)）：
 
